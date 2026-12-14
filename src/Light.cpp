@@ -1,7 +1,8 @@
 #include "Light.h"
 
-#include <NeoPixelBus.h>
-#include <NeoPixelBusLg.h>
+#include <Arduino.h>
+#include <FastLED.h>
+#include <Preferences.h>
 
 #include "AlarmSettings.h"
 #include "PinConfig.h"
@@ -9,11 +10,11 @@
 
 namespace {
 
-constexpr uint16_t kLedCount = 17;
+constexpr uint16_t kLedCount = 62;
 constexpr uint16_t kWakeupSegmentStart = 0;
-constexpr uint16_t kWakeupSegmentCount = 11;
-constexpr uint16_t kFrontlightSegmentStart = 11;
-constexpr uint16_t kFrontlightSegmentCount = 6;
+constexpr uint16_t kWakeupSegmentCount = 40;
+constexpr uint16_t kFrontlightSegmentStart = 40;
+constexpr uint16_t kFrontlightSegmentCount = 22;
 
 constexpr unsigned long kFrontlightOnMs = 10000;   // full brightness duration after a manual trigger
 constexpr unsigned long kFrontlightFadeMs = 5000;  // fade-out duration after that
@@ -34,44 +35,13 @@ constexpr unsigned long kFrontlightGraceMs = 3000;
 // getFrontlightIntensityPercent() (SettingsMenu.h), independent of the
 // wake-up ramp's own Intensity setting.
 //
-// Frontlight color *shape* (the white:red ratio) was user-calibrated
-// by eye on the real panel via hw_tests/led_strip_test.cpp's "front"
-// target — warmer and dimmer than a plain white value alone — at the
-// values white=20/red=17 (of 255), which is defined here as the
-// *100%* endpoint scaled down to reproduce those exact numbers at the
-// Frontlight intensity setting's 10% mark, its minimum (200*0.10=20,
-// 170*0.10=17) — per explicit request that 10% (not 20%) match the
-// pre-existing calibration exactly, and that 10% be the floor since
-// anything dimmer isn't actually visible (same reasoning as Volume's
-// own 10% floor, SettingsMenu.cpp).
-constexpr uint8_t kFrontlightMaxWhite = 200;
-constexpr uint8_t kFrontlightMaxRed = 170;
-
-// SK1612 (RGBW, 4 bytes/pixel) — swapped in for the WS2805 (RGBCCT)
-// originally planned here. Two things are unverified until tested on
-// real hardware (same as the WS2805's color order was):
-// - Color order: NeoGrbwFeature (G,R,B,W) is the common wire order for
-//   this WS2812-family style of RGBW chip — swap to NeoRgbwFeature (or
-//   another Neo4ByteFeature permutation) if channels come out wrong.
-// - Protocol timing: no dedicated "Sk1612" method exists in NeoPixelBus
-//   (unlike Sk6812, which has its own distinct timing profile) and no
-//   public datasheet was found for this specific chip, so this
-//   defaults to NeoWs2812xMethod (the common 800kHz WS2812-family
-//   timing most RGBW chips of this style use) — if the strip flickers
-//   or shows garbled colors, try NeoSk6812Method instead (see
-//   hw_tests/led_strip_test.cpp, which has both readily swappable for
-//   exactly this kind of on-hardware verification).
-//
-// NeoPixelBusLg (not plain NeoPixelBus) specifically so this applies
-// the same NeoGammaEquationMethod gamma correction that
-// hw_tests/led_strip_test.cpp's identical NeoPixelBusLg<...> gets by
-// default (even at full luminance) — without it, raw values dialed in
-// on that test tool (which are gamma-corrected before hitting the
-// LEDs) looked far dimmer there than the same raw numbers sent
-// uncorrected through a plain NeoPixelBus here. Luminance is left at
-// its default 255 (no additional dimming) so gamma is the only active
-// correction, matching the test tool's default state.
-NeoPixelBusLg<NeoGrbwFeature, NeoWs2812xMethod> strip(kLedCount, LED_STRIP_DATA);
+// WS2812B uses GRB wire order. Keep the buffer shared by FastLED and
+// both independently controlled strip segments.
+CRGB leds[kLedCount];
+Preferences lightPrefs;
+uint8_t wakeupLightColorPreset = 0;
+uint8_t nightlightColorPreset = 2;
+uint8_t frontlightColorPreset = 0;
 
 // 0 = inactive (never triggered, or its fade-out fully completed).
 // Otherwise the millis() deadline full brightness holds until, after
@@ -82,7 +52,7 @@ NeoPixelBusLg<NeoGrbwFeature, NeoWs2812xMethod> strip(kLedCount, LED_STRIP_DATA)
 // lets an active UI state hold the light on far longer than
 // kFrontlightOnMs while never resurrecting one that's already off.
 unsigned long frontlightHoldUntilMs = 0;
-// True while "Frontlight mode" (Settings, System tab) is Manual and a
+// True while "Frontlight mode" (Settings, Light tab) is Manual and a
 // short EXIT press has switched the frontlight fully on — stays true,
 // ignoring frontlightHoldUntilMs entirely, until endFrontlightManualHold()
 // is called (main.cpp's dismissAlarm()). Irrelevant in Auto mode, where
@@ -109,7 +79,7 @@ constexpr unsigned long kDismissFadeMs = 1000; // fade-out duration once the hol
 // kDismissHoldMs, then fades it down to black over the following
 // kDismissFadeMs, both measured from that timestamp.
 unsigned long dismissFadeStartMs = 0;
-RgbwColor dismissFadeFromColor(0);
+CRGB dismissFadeFromColor = CRGB::Black;
 
 // Last-sent state per segment — .Show() is a real RMT transfer, only
 // call it when something actually changed, same reasoning as
@@ -117,8 +87,8 @@ RgbwColor dismissFadeFromColor(0);
 // much of a saving while a fade is actively animating — the value
 // changes most ticks anyway — but avoids needless Show() calls while
 // idle/off or holding steady.)
-RgbwColor lastFrontlightColor(1, 1, 1, 1); // impossible-to-start-at value forces the first Show()
-RgbwColor lastWakeupColor(1, 1, 1, 1);
+CRGB lastFrontlightColor(1, 1, 1); // impossible-to-start-at value forces the first show()
+CRGB lastWakeupColor(1, 1, 1);
 
 // Same color progression as hw_tests/led_strip_test.cpp's `sunrise`
 // command (dark-orange -> deepening orange -> golden amber -> warm
@@ -129,20 +99,60 @@ RgbwColor lastWakeupColor(1, 1, 1, 1);
 // git history/project memory) — if this is ever revisited again, that
 // prior back-and-forth is worth rereading first.
 struct SunriseStage {
-  uint8_t r, g, b, w;
+  uint8_t r, g, b;
 };
 constexpr SunriseStage kSunriseStages[] = {
-    {25, 12, 0, 0},        // pre-dawn: dark orange, dim
-    {70, 30, 0, 0},        // deeper orange
-    {150, 60, 0, 0},       // orange, brighter
-    {220, 90, 0, 5},       // bright orange
-    {255, 110, 0, 10},     // orange-amber
-    {255, 130, 15, 40},    // amber
-    {255, 150, 30, 100},   // golden amber
-    {255, 180, 90, 180},   // warm yellow-white
-    {255, 210, 150, 255},  // warm daylight white
+    {25, 8, 0},     // pre-dawn: dark orange, dim
+    {70, 20, 0},    // deeper orange
+    {150, 45, 0},   // orange, brighter
+    {220, 70, 5},   // bright orange
+    {255, 90, 10},  // orange-amber
+    {255, 115, 20}, // amber
+    {255, 150, 45}, // golden amber
+    {255, 195, 110}, // warm yellow-white
+    {255, 225, 175}, // warm daylight white
 };
 constexpr int kSunriseStageCount = sizeof(kSunriseStages) / sizeof(kSunriseStages[0]);
+
+struct ColorPreset {
+  const char *label;
+  const char *swatch;
+  uint8_t r, g, b;
+  uint8_t blendPercent;
+};
+
+constexpr ColorPreset kWakeupColorPresets[] = {
+    {"Sunrise (current)", "#ffe1af", 255, 225, 175, 0},
+    {"Warm white", "#ffb370", 255, 160, 85, 70},
+    {"Neutral white", "#ffe7c2", 255, 235, 205, 65},
+    {"Cool white", "#c7dae7", 175, 215, 255, 70},
+    {"Amber", "#ff832f", 255, 100, 5, 75},
+    {"Red", "#ff3d27", 255, 20, 5, 80},
+    {"Green", "#4ff933", 35, 255, 20, 80},
+    {"Blue", "#3b59ef", 10, 55, 255, 80},
+    {"Purple", "#c341ef", 180, 25, 255, 80},
+};
+constexpr int kWakeupColorPresetCount = sizeof(kWakeupColorPresets) / sizeof(kWakeupColorPresets[0]);
+constexpr const char *kNightlightColorSwatches[] = {
+    "#ffe1af", "#ffb370", "#ffffff", "#c7dae7", "#ff832f", "#ff3d27", "#4ff933", "#3b59ef", "#c341ef",
+};
+
+constexpr ColorPreset kFrontlightColorPresets[] = {
+    {"Warm white (current)", "#ff7823", 255, 120, 35, 100},
+    {"Neutral white", "#ffbe82", 255, 190, 130, 100},
+    {"Cool white", "#b9dcff", 185, 220, 255, 100},
+    {"Amber", "#ff5a05", 255, 90, 5, 100},
+    {"Red", "#ff1e0a", 255, 30, 10, 100},
+    {"Green", "#23ff19", 35, 255, 25, 100},
+    {"Blue", "#0f41ff", 15, 65, 255, 100},
+    {"Purple", "#b423ff", 180, 35, 255, 100},
+};
+constexpr int kFrontlightColorPresetCount = sizeof(kFrontlightColorPresets) / sizeof(kFrontlightColorPresets[0]);
+
+CRGB dimColor(CRGB color, uint8_t amount) {
+  color.nscale8(amount);
+  return color;
+}
 
 // Interpolated color at progress `fraction` (0.0 = pre-dawn start,
 // 1.0 = full warm daylight white) through the stage table above —
@@ -150,7 +160,7 @@ constexpr int kSunriseStageCount = sizeof(kSunriseStages) / sizeof(kSunriseStage
 // evaluated at a single point in time instead of stepped through
 // continuously, since here it's driven by how close `now` is to the
 // alarm rather than a fixed 20s demo duration.
-RgbwColor sunriseColor(float fraction) {
+CRGB sunriseColor(float fraction) {
   if (fraction < 0.0f) fraction = 0.0f;
   if (fraction > 1.0f) fraction = 1.0f;
   float stagePos = fraction * (kSunriseStageCount - 1);
@@ -159,8 +169,30 @@ RgbwColor sunriseColor(float fraction) {
   float stageFraction = stagePos - stageIndex;
   const SunriseStage &a = kSunriseStages[stageIndex];
   const SunriseStage &b = kSunriseStages[stageIndex + 1];
-  return RgbwColor((uint8_t)(a.r + (b.r - a.r) * stageFraction), (uint8_t)(a.g + (b.g - a.g) * stageFraction),
-                    (uint8_t)(a.b + (b.b - a.b) * stageFraction), (uint8_t)(a.w + (b.w - a.w) * stageFraction));
+  return CRGB((uint8_t)(a.r + (b.r - a.r) * stageFraction), (uint8_t)(a.g + (b.g - a.g) * stageFraction),
+              (uint8_t)(a.b + (b.b - a.b) * stageFraction));
+}
+
+CRGB tintSunriseColor(CRGB color, float progress, uint8_t presetIndex) {
+  const ColorPreset &preset = kWakeupColorPresets[presetIndex];
+  float amount = (float)preset.blendPercent / 100.0f * progress;
+  return CRGB((uint8_t)(color.r + (preset.r - color.r) * amount),
+              (uint8_t)(color.g + (preset.g - color.g) * amount),
+              (uint8_t)(color.b + (preset.b - color.b) * amount));
+}
+
+CRGB wakeupSunriseColor(CRGB color, float progress) {
+  return tintSunriseColor(color, progress, wakeupLightColorPreset);
+}
+
+CRGB nightlightPresetColor() {
+  if (nightlightColorPreset == 2) return CRGB::White;
+  return tintSunriseColor(sunriseColor(1.0f), 1.0f, nightlightColorPreset);
+}
+
+CRGB scaledFrontlightColor(float intensity) {
+  const ColorPreset &preset = kFrontlightColorPresets[frontlightColorPreset];
+  return CRGB((uint8_t)(preset.r * intensity), (uint8_t)(preset.g * intensity), (uint8_t)(preset.b * intensity));
 }
 
 // How often the automatic before-alarm ramp's brightness is
@@ -171,10 +203,15 @@ RgbwColor sunriseColor(float fraction) {
 // single loop() iteration.
 constexpr unsigned long kRampUpdateIntervalMs = 10000;
 unsigned long lastRampUpdateMs = 0;
-RgbwColor cachedRampColor(0);
+CRGB cachedRampColor = CRGB::Black;
+// The alarm the ramp is currently building toward, from getNextAlarm()
+// (next occurrence of any enabled alarm) — refreshed together with the
+// cached color on each kRampUpdateIntervalMs tick.
+AlarmTime nextRampAlarm = {7, 0, true, kAllDaysMask};
+int nextRampMinutes = 0;
 
-void setSegment(uint16_t start, uint16_t count, RgbwColor color) {
-  for (uint16_t i = 0; i < count; i++) strip.SetPixelColor(start + i, color);
+void setSegment(uint16_t start, uint16_t count, const CRGB &color) {
+  for (uint16_t i = 0; i < count; i++) leds[start + i] = color;
 }
 
 // 1.0 until frontlightHoldUntilMs, then a linear fade to 0 over
@@ -182,8 +219,7 @@ void setSegment(uint16_t start, uint16_t count, RgbwColor color) {
 // state once the fade fully completes, so triggering later starts a
 // clean new cycle rather than resuming a stale one. Returned as a
 // 0..1 fraction (rather than a single brightness byte) so it can scale
-// both the white and red channels of the calibrated frontlight color
-// together.
+// all three channels of the warm frontlight color together.
 float frontlightFraction() {
   if (frontlightHoldUntilMs == 0) return 0.0f;
   long remaining = (long)(frontlightHoldUntilMs - millis());
@@ -237,30 +273,88 @@ bool nightLightActive() {
   return nightLightOn || (millis() - nightLightToggledAtMs < kNightLightFadeMs);
 }
 
-// Seconds from `now` until the next occurrence of hour:minute:00 —
-// same wraparound logic as EpaperDisplay.cpp's private minutesUntil()
-// (small enough to duplicate here rather than add a cross-module
-// dependency for one arithmetic helper), just at second instead of
-// minute resolution, since the ramp below now updates more often than
-// once a minute. Note the wraparound this relies on: the instant the
-// alarm's own hour:minute:00 is reached (i.e. it just fired), this
-// reports ~24h rather than 0 — which is exactly what makes the
-// automatic ramp naturally fall back to "off" right after ringing
-// starts, without updateLight() needing to special-case that moment.
-long secondsUntil(const struct tm &now, int hour, int minute) {
-  long nowSeconds = now.tm_hour * 3600L + now.tm_min * 60L + now.tm_sec;
-  long targetSeconds = (long)hour * 3600L + (long)minute * 60L;
-  long delta = targetSeconds - nowSeconds;
-  if (delta <= 0) delta += 24L * 3600L;
-  return delta;
-}
-
 } // namespace
 
 void initLight() {
-  strip.Begin();
-  strip.ClearTo(RgbwColor(0));
-  strip.Show();
+  if (!lightPrefs.begin("paperwake", false)) Serial.println("[Light] Failed to open preferences");
+  wakeupLightColorPreset = lightPrefs.getUChar("wakeLightColor", 0);
+  if (wakeupLightColorPreset >= kWakeupColorPresetCount) wakeupLightColorPreset = 0;
+  nightlightColorPreset = lightPrefs.getUChar("nightColor", 2);
+  if (nightlightColorPreset >= kWakeupColorPresetCount) nightlightColorPreset = 2;
+  frontlightColorPreset = lightPrefs.getUChar("frontColor", 0);
+  if (frontlightColorPreset >= kFrontlightColorPresetCount) frontlightColorPreset = 0;
+  FastLED.addLeds<WS2812B, LED_STRIP_DATA, GRB>(leds, kLedCount);
+  FastLED.clear(true);
+}
+
+int getWakeupLightColor() { return wakeupLightColorPreset; }
+
+bool setWakeupLightColor(int preset) {
+  if (preset < 0 || preset >= kWakeupColorPresetCount) return false;
+  uint8_t value = (uint8_t)preset;
+  if (lightPrefs.putUChar("wakeLightColor", value) != sizeof(value)) {
+    Serial.println("[Light] Failed to save wake-up light color preset");
+    return false;
+  }
+  wakeupLightColorPreset = value;
+  lastRampUpdateMs = millis() - kRampUpdateIntervalMs;
+  return true;
+}
+
+int getWakeupLightColorCount() { return kWakeupColorPresetCount; }
+
+const char *getWakeupLightColorLabel(int preset) {
+  return preset >= 0 && preset < kWakeupColorPresetCount ? kWakeupColorPresets[preset].label : "";
+}
+
+const char *getWakeupLightColorSwatch(int preset) {
+  return preset >= 0 && preset < kWakeupColorPresetCount ? kWakeupColorPresets[preset].swatch : "";
+}
+
+int getNightlightColor() { return nightlightColorPreset; }
+
+bool setNightlightColor(int preset) {
+  if (preset < 0 || preset >= kWakeupColorPresetCount) return false;
+  uint8_t value = (uint8_t)preset;
+  if (lightPrefs.putUChar("nightColor", value) != sizeof(value)) {
+    Serial.println("[Light] Failed to save nightlight color preset");
+    return false;
+  }
+  nightlightColorPreset = value;
+  return true;
+}
+
+int getNightlightColorCount() { return kWakeupColorPresetCount; }
+
+const char *getNightlightColorLabel(int preset) {
+  return preset >= 0 && preset < kWakeupColorPresetCount ? kWakeupColorPresets[preset].label : "";
+}
+
+const char *getNightlightColorSwatch(int preset) {
+  return preset >= 0 && preset < kWakeupColorPresetCount ? kNightlightColorSwatches[preset] : "";
+}
+
+int getFrontlightColor() { return frontlightColorPreset; }
+
+bool setFrontlightColor(int preset) {
+  if (preset < 0 || preset >= kFrontlightColorPresetCount) return false;
+  uint8_t value = (uint8_t)preset;
+  if (lightPrefs.putUChar("frontColor", value) != sizeof(value)) {
+    Serial.println("[Light] Failed to save frontlight color preset");
+    return false;
+  }
+  frontlightColorPreset = value;
+  return true;
+}
+
+int getFrontlightColorCount() { return kFrontlightColorPresetCount; }
+
+const char *getFrontlightColorLabel(int preset) {
+  return preset >= 0 && preset < kFrontlightColorPresetCount ? kFrontlightColorPresets[preset].label : "";
+}
+
+const char *getFrontlightColorSwatch(int preset) {
+  return preset >= 0 && preset < kFrontlightColorPresetCount ? kFrontlightColorPresets[preset].swatch : "";
 }
 
 void triggerFrontlight() {
@@ -310,15 +404,14 @@ void updateLight(const struct tm &now, bool ringing, bool frontlightKeepAlive) {
   if (frontlightKeepAlive && frontlightHoldUntilMs != 0) {
     frontlightHoldUntilMs = millis() + kFrontlightGraceMs;
   }
-  RgbwColor frontlightColor;
+  CRGB frontlightColor;
   if (isEditingFrontlightIntensity()) {
     // Live preview: full "on" (ignore the on/off timer/fraction
     // entirely) at whatever intensity is currently being dialed in,
     // using the *draft* value, not the committed one — same idea as
     // the wake-up-light previews below.
     float previewFrac = getFrontlightIntensityPreviewPercent() / 100.0f;
-    frontlightColor = RgbwColor((uint8_t)(kFrontlightMaxRed * previewFrac), 0, 0,
-                                 (uint8_t)(kFrontlightMaxWhite * previewFrac));
+    frontlightColor = scaledFrontlightColor(previewFrac);
   } else if (ringing) {
     // Full "on" for the whole ringing session, through any number of
     // snoozes (mode stays Mode::RINGING the whole time — see
@@ -330,19 +423,16 @@ void updateLight(const struct tm &now, bool ringing, bool frontlightKeepAlive) {
     // wake-up-light segment's own ringing branch below — whatever timer
     // state it's in resumes normally once ringing ends.
     float frontlightIntensityFrac = getFrontlightIntensityPercent() / 100.0f;
-    frontlightColor = RgbwColor((uint8_t)(kFrontlightMaxRed * frontlightIntensityFrac), 0, 0,
-                                 (uint8_t)(kFrontlightMaxWhite * frontlightIntensityFrac));
+    frontlightColor = scaledFrontlightColor(frontlightIntensityFrac);
   } else if (frontlightManualOn) {
     // Manual mode's hold — full "on", no timer, until
     // endFrontlightManualHold() is called at the next dismiss.
     float frontlightIntensityFrac = getFrontlightIntensityPercent() / 100.0f;
-    frontlightColor = RgbwColor((uint8_t)(kFrontlightMaxRed * frontlightIntensityFrac), 0, 0,
-                                 (uint8_t)(kFrontlightMaxWhite * frontlightIntensityFrac));
+    frontlightColor = scaledFrontlightColor(frontlightIntensityFrac);
   } else {
     float frontlightFrac = frontlightFraction();
     float frontlightIntensityFrac = getFrontlightIntensityPercent() / 100.0f;
-    frontlightColor = RgbwColor((uint8_t)(kFrontlightMaxRed * frontlightIntensityFrac * frontlightFrac), 0, 0,
-                                 (uint8_t)(kFrontlightMaxWhite * frontlightIntensityFrac * frontlightFrac));
+    frontlightColor = scaledFrontlightColor(frontlightIntensityFrac * frontlightFrac);
   }
   if (!(frontlightColor == lastFrontlightColor)) {
     setSegment(kFrontlightSegmentStart, kFrontlightSegmentCount, frontlightColor);
@@ -367,7 +457,7 @@ void updateLight(const struct tm &now, bool ringing, bool frontlightKeepAlive) {
   // The manual night light stays independent of it on purpose: it's a
   // deliberate manual override, not part of the automatic behavior the
   // setting controls.
-  RgbwColor wakeupColor(0);
+  CRGB wakeupColor = CRGB::Black;
   if (ringing && getLightEnabled()) {
     // Capped by Intensity, same as the ramp — the ramp's own last
     // color (at fraction=1.0, right as the alarm fires) is already
@@ -376,7 +466,7 @@ void updateLight(const struct tm &now, bool ringing, bool frontlightKeepAlive) {
     // left off instead of jumping to full brightness regardless of
     // Intensity.
     uint8_t intensityByte = (uint8_t)(getLightIntensityPercent() / 100.0f * 255.0f);
-    wakeupColor = sunriseColor(1.0f).Dim(intensityByte);
+    wakeupColor = dimColor(wakeupSunriseColor(sunriseColor(1.0f), 1.0f), intensityByte);
     dismissFadeStartMs = 0; // cancel any pending dismiss hold/fade-out if ringing resumes
   } else if (isEditingLightIntensity()) {
     // Live preview of the final (fully-ramped, right-as-the-alarm-
@@ -386,31 +476,31 @@ void updateLight(const struct tm &now, bool ringing, bool frontlightKeepAlive) {
     // percentage alone. Takes priority over everything below (dismiss
     // fade/night light/ramp) while actively editing this one item.
     uint8_t previewByte = (uint8_t)(getLightIntensityPreviewPercent() / 100.0f * 255.0f);
-    wakeupColor = sunriseColor(1.0f).Dim(previewByte);
+    wakeupColor = dimColor(wakeupSunriseColor(sunriseColor(1.0f), 1.0f), previewByte);
   } else if (isEditingNightlightIntensity()) {
     // Live preview of the manual night light's brightness at whatever
-    // intensity is currently being dialed in — same idea as the
-    // Wake-up-intensity preview above, just plain white (the night
-    // light has no color progression) and full "on" (ignoring its own
-    // fade timer) so the draft value is immediately visible.
+    // intensity is currently being dialed in. The manual nightlight
+    // uses its own selected color and is shown full-on for preview.
     uint8_t previewByte = (uint8_t)(getNightlightIntensityPreviewPercent() / 100.0f * 255.0f);
-    wakeupColor = RgbwColor(0, 0, 0, previewByte);
+    wakeupColor = dimColor(nightlightPresetColor(), previewByte);
   } else if (dismissFadeStartMs != 0 && millis() - dismissFadeStartMs < kDismissHoldMs + kDismissFadeMs) {
     unsigned long elapsed = millis() - dismissFadeStartMs;
     if (elapsed < kDismissHoldMs) {
       wakeupColor = dismissFadeFromColor; // hold steady, fade hasn't started yet
     } else {
       float fadeFraction = (float)(elapsed - kDismissHoldMs) / (float)kDismissFadeMs;
-      wakeupColor = dismissFadeFromColor.Dim((uint8_t)(255.0f * (1.0f - fadeFraction)));
+      wakeupColor = dimColor(dismissFadeFromColor, (uint8_t)(255.0f * (1.0f - fadeFraction)));
     }
   } else if (nightLightActive()) {
-    wakeupColor = RgbwColor(0, 0, 0, nightLightBrightness());
-  } else if (getLightEnabled() && getAlarm().enabled) {
-    // getAlarm().enabled, not just getLightEnabled() ("Wake-up" > 0%)
+    wakeupColor = dimColor(nightlightPresetColor(), nightLightBrightness());
+  } else if (getLightEnabled() && getNextAlarm(now, nextRampAlarm, nextRampMinutes)) {
+    // getNextAlarm(), not just getLightEnabled() ("Wake-up" > 0%)
     // — aborts the ramp (not faded, cuts on the very next frame) the
-    // moment the alarm itself is disabled while the ramp was still
-    // building up, since it's building toward a specific alarm that,
-    // disabled, is no longer going to fire. Explicit request.
+    // moment there's no enabled alarm left to build toward, since the
+    // ramp builds toward a specific alarm that, disabled, is no longer
+    // going to fire. Explicit request.
+    // Targets the *next occurrence* of any enabled alarm (honoring its
+    // daysMask) rather than fixed alarm 0 — multi-alarm rework.
     int durationMin = getLightDurationMinutes();
     if (durationMin > 0) {
       // Recomputed at most every kRampUpdateIntervalMs, not every
@@ -419,18 +509,18 @@ void updateLight(const struct tm &now, bool ringing, bool frontlightKeepAlive) {
       // the strip far more often than the eye can tell apart.
       if (millis() - lastRampUpdateMs >= kRampUpdateIntervalMs) {
         lastRampUpdateMs = millis();
-        long secondsUntilAlarm = secondsUntil(now, getAlarm().hour, getAlarm().minute);
+        long secondsUntilAlarm = (long)nextRampMinutes * 60L - now.tm_sec;
         long durationSec = (long)durationMin * 60L;
         Serial.printf("[Light] ramp check: secondsUntilAlarm=%ld durationSec=%ld alarm=%02d:%02d now=%02d:%02d:%02d\n",
-                      secondsUntilAlarm, durationSec, getAlarm().hour, getAlarm().minute, now.tm_hour, now.tm_min,
+                      secondsUntilAlarm, durationSec, nextRampAlarm.hour, nextRampAlarm.minute, now.tm_hour, now.tm_min,
                       now.tm_sec);
         if (secondsUntilAlarm <= durationSec) {
           float elapsedFraction = 1.0f - (float)secondsUntilAlarm / (float)durationSec;
           if (elapsedFraction < 0.0f) elapsedFraction = 0.0f;
           uint8_t intensityByte = (uint8_t)(getLightIntensityPercent() / 100.0f * 255.0f);
-          cachedRampColor = sunriseColor(elapsedFraction).Dim(intensityByte);
+          cachedRampColor = dimColor(wakeupSunriseColor(sunriseColor(elapsedFraction), elapsedFraction), intensityByte);
         } else {
-          cachedRampColor = RgbwColor(0);
+          cachedRampColor = CRGB::Black;
         }
       }
       wakeupColor = cachedRampColor;
@@ -442,5 +532,5 @@ void updateLight(const struct tm &now, bool ringing, bool frontlightKeepAlive) {
     changed = true;
   }
 
-  if (changed) strip.Show();
+  if (changed) FastLED.show();
 }

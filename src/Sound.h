@@ -1,9 +1,10 @@
 #pragma once
 
+#include <WString.h>
+
 // Alarm sound via the MAX98357A I2S amp (Stap 2). Plays an uploaded
-// /sounds/<file> (WAV/MP3, see SettingsMenu.h's "Sound" item) or, if
-// "Tone" is selected (or the selected file is missing), a short
-// embedded fallback clip (include/FallbackTone.h). See "Volume" for
+// /sounds/<file> (WAV/MP3), an embedded ambient loop, or the embedded
+// Tone (also used if the selected file is missing). See "Volume" for
 // the amplitude control.
 //
 // The actual decode/feed work runs on its own dedicated FreeRTOS task
@@ -12,10 +13,10 @@
 // xTaskCreatePinnedToCore() call for the full reasoning), independent
 // of main.cpp's loop() — this is what lets alarm audio keep playing
 // smoothly even while loop() is stuck inside a blocking e-paper
-// refresh. That same task also keeps whatever's currently selected
-// preloaded and paused in the background whenever nothing's ringing —
-// see invalidatePreloadedSound() below — so starting an alarm never
-// needs to touch the SD card on the critical path.
+// refresh. That same task keeps the global/default sound preloaded and
+// paused in the background whenever nothing's ringing — see
+// invalidatePreloadedSound() below. Alarms with a different
+// per-alarm choice load that sound when they start.
 
 void initSound();
 
@@ -23,6 +24,17 @@ void initSound();
 // flag the audio task reads (cheap, non-blocking, near-instant) —
 // actual playback start/stop happens on that task within a couple ms.
 void updateAlarmSound(bool playing);
+
+// Requests an immediate stop and waits briefly until the dedicated audio
+// task has torn down playback. Used by alert dismissal/snooze before a
+// potentially blocking display refresh, so old I2S samples cannot keep
+// playing while the screen updates.
+void stopAlarmSoundNow();
+
+// Temporarily use a selected sound for a web alert or scheduled alarm
+// without changing the global/default sound setting.
+void setSoundOverride(const String &filename);
+void clearSoundOverride();
 
 // True once the currently-starting/current playback session has real
 // decoded audio in the I2S DMA queue (not just "a session object

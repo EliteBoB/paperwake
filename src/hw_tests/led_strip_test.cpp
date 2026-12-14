@@ -1,4 +1,4 @@
-// Standalone hardware bring-up test for the SK1612 (RGBW, 4-channel)
+// Standalone hardware bring-up test for the WS2812B (RGB, 3-channel)
 // addressable LED strip. Separate from the main PaperWake firmware —
 // build/flash it with its own PlatformIO environment:
 //
@@ -9,18 +9,17 @@
 //   r<0-255>   red channel        e.g. r255
 //   g<0-255>   green channel      e.g. g128
 //   b<0-255>   blue channel       e.g. b0
-//   w<0-255>   white channel      e.g. w255
 //   i<0-255>   overall brightness (luminance) — whole strip, not just
-//              the current target (NeoPixelBusLg's SetLuminance() is a
-//              global scalar), e.g. i128
+//              the current target (FastLED brightness is global),
+//              e.g. i128
 //   red / green / blue / white / off   quick single-channel presets
-//   sunrise                      20s simulated sunrise (RGB + white ramp)
+//   sunrise                      20s simulated sunrise (RGB ramp)
 //   wake / front / all           select which segment subsequent color
-//                                commands (r/g/b/w, presets, sunrise)
+//                                commands (r/g/b, presets, sunrise)
 //                                apply to — matches the real firmware's
 //                                split (Light.cpp): wake = pixels
-//                                0-10 (wake-up light), front = pixels
-//                                11-16 (frontlight). Pixels outside the
+//                                0-39 (wake-up light), front = pixels
+//                                40-61 (frontlight). Pixels outside the
 //                                selected target keep whatever color
 //                                they last had — this is what makes the
 //                                two segments independently addressable
@@ -28,38 +27,25 @@
 //   help                         reprint this list
 
 #include <Arduino.h>
-#include <NeoPixelBus.h>
-#include <NeoPixelBusLg.h>
+#include <FastLED.h>
 #include "PinConfig.h"
 
 namespace {
 
-// Matches the real strip described in PinConfig.h (17 pixels total).
+// Matches the real strip described in PinConfig.h (62 pixels total).
 // Change if testing a different length before it's cut to size.
-constexpr uint16_t kPixelCount = 17;
+constexpr uint16_t kPixelCount = 62;
 
 // Segment split matches Light.cpp exactly — keep the two in sync if
 // either ever changes.
 constexpr uint16_t kWakeupSegmentStart = 0;
-constexpr uint16_t kWakeupSegmentCount = 11;
-constexpr uint16_t kFrontlightSegmentStart = 11;
-constexpr uint16_t kFrontlightSegmentCount = 6;
+constexpr uint16_t kWakeupSegmentCount = 40;
+constexpr uint16_t kFrontlightSegmentStart = 40;
+constexpr uint16_t kFrontlightSegmentCount = 22;
 
-// Two things are unverified until tested on real hardware:
-// - Color order: NeoGrbwFeature (G,R,B,W) is the common wire order for
-//   this WS2812-family style of RGBW chip — if a channel lights the
-//   wrong color (e.g. "r255" shows green), switch to NeoRgbwFeature.
-// - Protocol timing: no dedicated "Sk1612" method exists in NeoPixelBus
-//   and no public datasheet was found for this specific chip, so this
-//   defaults to NeoWs2812xMethod (the common 800kHz WS2812-family
-//   timing most RGBW chips of this style use) — if the strip flickers
-//   or shows garbled colors, try NeoSk6812Method instead (SK6812 has
-//   its own distinct timing profile in NeoPixelBus).
-using LedStrip = NeoPixelBusLg<NeoGrbwFeature, NeoWs2812xMethod>;
+CRGB leds[kPixelCount];
 
-LedStrip strip(kPixelCount, LED_STRIP_DATA);
-
-uint8_t red = 0, green = 0, blue = 0, white = 0;
+uint8_t red = 0, green = 0, blue = 0;
 uint8_t brightness = 255;
 
 enum class Target { All, Wakeup, Frontlight };
@@ -94,34 +80,32 @@ void targetRange(Target t, uint16_t &start, uint16_t &count) {
 }
 
 void printState() {
-  Serial.printf("target=%s  R=%3u G=%3u B=%3u W=%3u  brightness=%3u\n", targetName(target), red, green, blue, white,
-                brightness);
+  Serial.printf("target=%s  R=%3u G=%3u B=%3u  brightness=%3u\n", targetName(target), red, green, blue, brightness);
 }
 
 void printHelp() {
-  Serial.println(F("Commands: r<0-255> g<0-255> b<0-255> w<0-255> i<0-255>"));
+  Serial.println(F("Commands: r<0-255> g<0-255> b<0-255> i<0-255>"));
   Serial.println(F("Presets: red green blue white off sunrise"));
   Serial.println(F("Target select: wake front all (applies to subsequent color commands)"));
   Serial.println(F("help - show this again"));
 }
 
 // Rough real-sunrise color progression (dark orange -> deepening orange
-// -> golden amber -> warm daylight white), RGB+white only (this chip has
-// no separate cool-white channel). Values chosen by eye, not measured
+// -> golden amber -> warm daylight white). Values chosen by eye, not measured
 // against a real sunrise's spectrum — adjust freely.
 struct SunriseStage {
-  uint8_t r, g, b, w;
+  uint8_t r, g, b;
 };
 constexpr SunriseStage kSunriseStages[] = {
-    {25, 12, 0, 0},        // pre-dawn: dark orange, dim
-    {70, 30, 0, 0},        // deeper orange
-    {150, 60, 0, 0},       // orange, brighter
-    {220, 90, 0, 5},       // bright orange
-    {255, 110, 0, 10},     // orange-amber
-    {255, 130, 15, 40},    // amber
-    {255, 150, 30, 100},   // golden amber
-    {255, 180, 90, 180},   // warm yellow-white
-    {255, 210, 150, 255},  // warm daylight white
+    {25, 8, 0},      // pre-dawn: dark orange, dim
+    {70, 20, 0},     // deeper orange
+    {150, 45, 0},    // orange, brighter
+    {220, 70, 5},    // bright orange
+    {255, 90, 10},   // orange-amber
+    {255, 115, 20},  // amber
+    {255, 150, 45},  // golden amber
+    {255, 195, 110}, // warm yellow-white
+    {255, 225, 175}, // warm daylight white
 };
 constexpr int kSunriseStageCount = sizeof(kSunriseStages) / sizeof(kSunriseStages[0]);
 constexpr unsigned long kSunriseDurationMs = 20000;
@@ -166,13 +150,13 @@ bool readLine(String &outLine) {
 // e.g. "wake" then "sunrise" ramps just the wake-up segment while the
 // frontlight segment keeps whatever it last had.
 void runSunrise() {
-  Serial.printf("Sunrise gestart op target=%s (20s, stuur eender welk commando om af te breken)...\n",
+  Serial.printf("Sunrise started on target=%s (20s, send any command to abort)...\n",
                 targetName(target));
   uint16_t start, count;
   targetRange(target, start, count);
   unsigned long startMs = millis();
   unsigned long lastPrintMs = 0;
-  strip.SetLuminance(brightness);
+  FastLED.setBrightness(brightness);
 
   while (true) {
     unsigned long elapsed = millis() - startMs;
@@ -189,11 +173,9 @@ void runSunrise() {
     red = (uint8_t)(a.r + (b.r - a.r) * stageFraction);
     green = (uint8_t)(a.g + (b.g - a.g) * stageFraction);
     blue = (uint8_t)(a.b + (b.b - a.b) * stageFraction);
-    white = (uint8_t)(a.w + (b.w - a.w) * stageFraction);
-
-    RgbwColor color(red, green, blue, white);
-    for (uint16_t i = 0; i < count; i++) strip.SetPixelColor(start + i, color);
-    strip.Show();
+    CRGB color(red, green, blue);
+    for (uint16_t i = 0; i < count; i++) leds[start + i] = color;
+    FastLED.show();
 
     if (millis() - lastPrintMs >= 1000) {
       lastPrintMs = millis();
@@ -204,16 +186,16 @@ void runSunrise() {
 
     String nextCmd;
     if (readLine(nextCmd)) {
-      Serial.println(F("Sunrise afgebroken."));
+      Serial.println(F("Sunrise aborted."));
       handleCommand(nextCmd);
       return;
     }
     delay(kSunriseStepMs);
   }
-  Serial.println(F("Sunrise klaar (volledig daglicht-wit bereikt)."));
+  Serial.println(F("Sunrise complete (full daylight-white reached)."));
 }
 
-// Applies the current red/green/blue/white to the currently selected
+// Applies the current red/green/blue to the currently selected
 // target's pixel range only — pixels outside it keep whatever color
 // they were last set to, which is what makes "wake" and "front"
 // independently addressable without needing separate per-segment
@@ -221,22 +203,17 @@ void runSunrise() {
 void apply() {
   uint16_t start, count;
   targetRange(target, start, count);
-  RgbwColor color(red, green, blue, white);
-  for (uint16_t i = 0; i < count; i++) strip.SetPixelColor(start + i, color);
-  // Global to the whole strip, not just the selected target —
-  // NeoPixelBusLg's SetLuminance() is a single scalar applied at
-  // Show() time across the entire buffer, there's no per-segment
-  // variant. Worth knowing if "i" seems to also dim the other segment.
-  strip.SetLuminance(brightness);
-  strip.Show();
+  CRGB color(red, green, blue);
+  for (uint16_t i = 0; i < count; i++) leds[start + i] = color;
+  FastLED.setBrightness(brightness);
+  FastLED.show();
   printState();
 }
 
-void setColor(uint8_t r, uint8_t g, uint8_t b, uint8_t w) {
+void setColor(uint8_t r, uint8_t g, uint8_t b) {
   red = r;
   green = g;
   blue = b;
-  white = w;
   apply();
 }
 
@@ -251,27 +228,27 @@ void handleCommand(String cmd) {
     printHelp();
     return;
   }
-  if (lower == "off") return setColor(0, 0, 0, 0);
-  if (lower == "red") return setColor(255, 0, 0, 0);
-  if (lower == "green") return setColor(0, 255, 0, 0);
-  if (lower == "blue") return setColor(0, 0, 255, 0);
-  if (lower == "white") return setColor(0, 0, 0, 255);
+  if (lower == "off") return setColor(0, 0, 0);
+  if (lower == "red") return setColor(255, 0, 0);
+  if (lower == "green") return setColor(0, 255, 0);
+  if (lower == "blue") return setColor(0, 0, 255);
+  if (lower == "white") return setColor(255, 255, 255);
   if (lower == "sunrise") return runSunrise();
   if (lower == "wake") {
     target = Target::Wakeup;
-    Serial.println(F("Target: wake-up light (pixels 0-10)"));
+    Serial.println(F("Target: wake-up light (pixels 0-39)"));
     printState();
     return;
   }
   if (lower == "front") {
     target = Target::Frontlight;
-    Serial.println(F("Target: frontlight (pixels 11-16)"));
+    Serial.println(F("Target: frontlight (pixels 40-61)"));
     printState();
     return;
   }
   if (lower == "all") {
     target = Target::All;
-    Serial.println(F("Target: whole strip (pixels 0-16)"));
+    Serial.println(F("Target: whole strip (pixels 0-61)"));
     printState();
     return;
   }
@@ -289,14 +266,11 @@ void handleCommand(String cmd) {
     case 'b':
       blue = value;
       break;
-    case 'w':
-      white = value;
-      break;
     case 'i':
       brightness = value;
       break;
     default:
-      Serial.printf("Onbekend commando: %s\n", cmd.c_str());
+      Serial.printf("Unknown command: %s\n", cmd.c_str());
       return;
   }
   apply();
@@ -324,7 +298,7 @@ void setup() {
   pinMode(I2S_DIN, OUTPUT);
   digitalWrite(I2S_DIN, LOW);
 
-  strip.Begin();
+  FastLED.addLeds<WS2812B, LED_STRIP_DATA, GRB>(leds, kPixelCount);
   apply();
   printHelp();
 }

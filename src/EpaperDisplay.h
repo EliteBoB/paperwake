@@ -44,7 +44,7 @@ void updateAlarmIconPartial(const struct tm &now, int alarmHour, int alarmMinute
 // triggers (snoozeCount is always 0 at this point — the ZZZ icon row
 // only appears once a snooze has happened, via
 // updateWakeSnoozeIconsPartial() below).
-void drawAlarmScreen(const struct tm &now, int snoozeCount);
+void drawAlarmScreen(const struct tm &now, int snoozeCount, const char *message = nullptr);
 
 // Fast partial refresh of just the wake screen's current-time text.
 // Call on every minute change while the wake screen is showing —
@@ -60,8 +60,8 @@ void updateWakeSnoozeIconsPartial(int snoozeCount);
 // (TimeSync.h) changes, while in Mode::CLOCK.
 void updateWifiIconPartial(bool connected);
 
-// Settings menu (see SettingsMenu.h), Figma-matched: title + a 3-tab
-// bar (Alarm/Light/System, bold = current category) + a row list.
+// Settings menu (see SettingsMenu.h): title + a five-tab bar
+// (Alarm/Sound/Light/System/Power, bold = current category) + a row list.
 // drawSettingsScreen() is a full-screen redraw; call it once when
 // Settings mode is entered.
 void drawSettingsScreen();
@@ -120,3 +120,4 @@ void updateUploadStatusPartial();
 // whenever the status line text changes.
 void drawWifiSetupScreen();
 void updateWifiSetupStatusPartial();
+

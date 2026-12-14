@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "Alarm.h"
+#include "AlarmButton.h"
 #include "AlarmSettings.h"
 #include "Controls.h"
 #include "EpaperDisplay.h"
@@ -12,7 +13,12 @@
 #include "Sound.h"
 #include "SoundUpload.h"
 #include "TimeSync.h"
+#include "TimeZone.h"
+#include "UiStrings.h"
+#include "WebAdmin.h"
 #include "WifiSetup.h"
+#include "Rtc.h"
+
 
 namespace {
 
@@ -35,11 +41,9 @@ constexpr unsigned long kWifiSetupConnectedDisplayMs = 2000;
 constexpr int kAlarmEditMinuteStepMinutes = 1;
 constexpr int kAlarmEditHourStepMinutes = 60;
 
-enum class Mode { CLOCK, RINGING, SETTINGS, UPLOAD, WIFI_SETUP };
+enum class Mode { CLOCK, RINGING, SETTINGS, UPLOAD, WIFI_SETUP,
+               };
 
-// Tracks the last status line drawn on the upload screen, so
-// Mode::UPLOAD only triggers a partial refresh when it actually
-// changes (e.g. "Waiting..." -> "File received!"), not on every
 // loop() iteration while idle.
 String lastDrawnUploadStatus;
 
@@ -55,6 +59,20 @@ unsigned long wifiSetupConnectedAtMillis = 0;
 
 Mode mode = Mode::CLOCK;
 int lastDrawnMinute = -1;
+
+// Alarm shown on the clock face: the next *occurrence* of any enabled
+// alarm (honoring each one's daysMask — the multi-alarm rework), not
+// blindly alarm 0. Falls back to alarm 0 itself when nothing is
+// enabled, so its time still shows next to the crossed-out bell.
+// Note the physical controls (clock-face edit, MENU toggle) always act
+// on alarm 0 regardless of what this displays — see AlarmSettings.h.
+AlarmTime displayedAlarm(const struct tm &now) {
+  AlarmTime next;
+  int minutesUntil;
+  if (getNextAlarm(now, next, minutesUntil)) return next;
+  return getAlarm();
+}
+
 // Tracks the "no wifi" icon's last-drawn state (Mode::CLOCK only) so
 // it's only touched with a partial refresh on an actual change, not
 // re-drawn every timeTick — mirrors lastDrawnMinute's pattern. Synced
@@ -92,17 +110,30 @@ unsigned long lastAlarmEditActivityMillis = 0;
 // when a new session starts (see enterRinging()).
 bool isSnoozing = false;
 int snoozeCount = 0;
+bool webAlertActive = false;
+String webAlertMessage;
 
 // The "time until alarm" countdown only shows briefly right after a
 // new alarm time is saved (not while still editing) — see main.cpp's
 // alarm-editing block below and ClockLayout.h's kAlarmCountdown*.
 bool showingAlarmCountdown = false;
 unsigned long alarmCountdownShownAtMillis = 0;
+AlarmButton alarmButton;
 
-void enterRinging(const struct tm &now) {
+void enterRinging(const struct tm &now, bool webAlert = false, const String &message = String()) {
+  if (mode == Mode::UPLOAD) endSoundUpload();
   mode = Mode::RINGING;
+  webAlertActive = webAlert;
+  webAlertMessage = message;
   isSnoozing = false;
   snoozeCount = 0;
+  if (!webAlert) {
+    int alarmIndex = getTriggeredAlarmIndex();
+    if (hasAlarmSound(alarmIndex)) {
+      String alarmSound = getAlarmSound(alarmIndex);
+      setSoundOverride(alarmSound);
+    }
+  }
   ringingSessionStartMillis = millis();
   ringingAccumulatedMs = 0;
   digitalWrite(POWER_LED, HIGH); // stand-in for sound until Fase 2 (I2S amp)
@@ -127,7 +158,7 @@ void enterRinging(const struct tm &now) {
   while (!isAudioAudible() && millis() - audioWaitStartMs < kAudioStartTimeoutMs) {
     delay(2);
   }
-  drawAlarmScreen(now, snoozeCount);
+  drawAlarmScreen(now, snoozeCount, webAlertActive ? webAlertMessage.c_str() : nullptr);
   lastDrawnMinute = now.tm_min;
 }
 
@@ -140,8 +171,12 @@ void dismissAlarm(const struct tm &now) {
   // drawFullClockFace() below, which is a full refresh that blocks for
   // up to ~2s, so relying on it left the tone audibly playing for the
   // whole refresh instead of cutting off immediately on dismissal.
-  updateAlarmSound(false);
-  drawFullClockFace(now, getAlarm().hour, getAlarm().minute, getAlarm().enabled);
+  stopAlarmSoundNow();
+  clearSoundOverride();
+  webAlertActive = false;
+  webAlertMessage = "";
+  AlarmTime shown = displayedAlarm(now);
+  drawFullClockFace(now, shown.hour, shown.minute, shown.enabled);
   // Called *after* drawFullClockFace(), unlike updateAlarmSound() above
   // — opposite reasoning: stopWakeupLight() starts a 1s fade-out that
   // only actually animates once loop() is free to call updateLight()
@@ -168,7 +203,8 @@ void dismissAlarm(const struct tm &now) {
 // branch below — rather than discarding it the way EXIT/cancel does).
 void exitSettingsToClock(const struct tm &now) {
   mode = Mode::CLOCK;
-  drawFullClockFace(now, getAlarm().hour, getAlarm().minute, getAlarm().enabled);
+  AlarmTime shown = displayedAlarm(now);
+  drawFullClockFace(now, shown.hour, shown.minute, shown.enabled);
   lastDrawnMinute = now.tm_min;
   lastDrawnWifiConnected = isWifiConnected();
   lastFullRefreshMillis = millis();
@@ -181,12 +217,13 @@ void setup() {
 
   pinMode(POWER_LED, OUTPUT);
   digitalWrite(POWER_LED, LOW);
-
   initDisplay();
   drawBootLogo();
   initControls();
   initAlarmSettings();
   initSettingsMenu();
+  initTimeZone();
+  initRtc();
   // Before initSdCard()/initSound(): initSound() starts the audio task
   // on core 1 (same core setup()/loop() run on), which begins
   // background-preloading the selected sound almost immediately,
@@ -207,10 +244,14 @@ void setup() {
   initSdCard();
   initSound();
   initLight();
+  // Web admin portal: registers its routes once; the server itself
+  // (re)starts lazily in handleWebAdmin() whenever WiFi is connected.
+  initWebAdmin();
 
   struct tm now;
   if (getCurrentTime(now)) {
-    drawFullClockFace(now, getAlarm().hour, getAlarm().minute, getAlarm().enabled);
+    AlarmTime shown = displayedAlarm(now);
+    drawFullClockFace(now, shown.hour, shown.minute, shown.enabled);
     lastDrawnMinute = now.tm_min;
     lastDrawnWifiConnected = isWifiConnected();
   } else {
@@ -221,6 +262,7 @@ void setup() {
     // actual path to fix it from a phone.
     mode = Mode::WIFI_SETUP;
     wifiSetupCancelable = false; // nothing to cancel back to yet
+    webAdminSuspend(); // the captive portal needs port 80 for itself
     beginWifiSetup();
     drawWifiSetupScreen();
   }
@@ -228,6 +270,13 @@ void setup() {
 }
 
 void loop() {
+  // Web admin portal: served in the background in every mode except
+  // WiFi provisioning, which owns port 80 while active.
+  // Dangerous portal operations (OTA, config import) are additionally
+  // refused while the alarm is ringing.
+  webAdminSetBusy(mode == Mode::RINGING);
+  handleWebAdmin();
+
   // Buttons are polled every loop iteration (fast, ~10ms cadence) so
   // short presses are never missed. Everything time/WiFi/display
   // related is throttled separately via millis(), not via delay().
@@ -236,6 +285,8 @@ void loop() {
   bool up = upSteps > 0;
   bool down = downSteps > 0;
   bool menu = menuButtonPressed();
+  bool menuLongPressed = menuButtonLongPressed();
+  bool menuShortReleased = menuButtonShortReleased();
   bool exitPressed = exitButtonPressed();
   bool exitLongPressed = exitButtonLongPressed();
   bool exitShortReleased = exitButtonShortReleased();
@@ -258,6 +309,7 @@ void loop() {
   // otherwise block it forever whenever entered via the boot-time
   // fallback in setup().
   if (mode == Mode::WIFI_SETUP) {
+    alarmButton.update(false, menu, menuShortReleased, menuLongPressed, false);
     handleWifiSetup();
     if (isWifiSetupConnected()) {
       if (!wifiSetupShowingConnected) {
@@ -266,11 +318,13 @@ void loop() {
       } else if (millis() - wifiSetupConnectedAtMillis >= kWifiSetupConnectedDisplayMs) {
         wifiSetupShowingConnected = false;
         endWifiSetup();
+        webAdminResume(); // home-WiFi is up again — port 80 free for the admin portal
         syncTime();
         struct tm connectedNow;
         if (getCurrentTime(connectedNow)) {
           mode = Mode::CLOCK;
-          drawFullClockFace(connectedNow, getAlarm().hour, getAlarm().minute, getAlarm().enabled);
+          AlarmTime shown = displayedAlarm(connectedNow);
+          drawFullClockFace(connectedNow, shown.hour, shown.minute, shown.enabled);
           lastDrawnMinute = connectedNow.tm_min;
           lastDrawnWifiConnected = isWifiConnected();
           lastFullRefreshMillis = millis();
@@ -278,6 +332,7 @@ void loop() {
       }
     } else if (wifiSetupCancelable && exitPressed) {
       endWifiSetup();
+      webAdminResume();
       mode = Mode::SETTINGS;
       drawSettingsScreen();
     }
@@ -286,8 +341,34 @@ void loop() {
 
   struct tm now;
   if (!getCurrentTime(now)) {
+    alarmButton.update(false, menu, menuShortReleased, menuLongPressed, false);
     delay(10);
     return;
+  }
+
+  static bool lastTimeFormat = get12HourTime();
+  static int lastTimeZone = getTimeZoneIndex();
+  static int lastFixedOffset = getUtcOffsetHours();
+  if (lastTimeFormat != get12HourTime() || lastTimeZone != getTimeZoneIndex() ||
+      lastFixedOffset != getUtcOffsetHours()) {
+    lastTimeFormat = get12HourTime();
+    lastTimeZone = getTimeZoneIndex();
+    lastFixedOffset = getUtcOffsetHours();
+    if (mode == Mode::CLOCK) lastDrawnMinute = -1;
+    else if (mode == Mode::RINGING) {
+      drawAlarmScreen(now, snoozeCount, webAlertActive ? webAlertMessage.c_str() : nullptr);
+      lastDrawnMinute = now.tm_min;
+    } else if (mode == Mode::SETTINGS) {
+      drawSettingsScreen();
+    }
+  }
+
+  String alertSound;
+  String alertMessage;
+  if (takeWebAlertRequest(alertSound, alertMessage)) {
+    if (mode == Mode::SETTINGS && isSettingsEditing()) settingsCancelEdit();
+    setSoundOverride(alertSound);
+    enterRinging(now, true, alertMessage);
   }
 
   // The alarm can trigger from CLOCK or SETTINGS (not while already
@@ -298,11 +379,15 @@ void loop() {
     enterRinging(now);
   }
 
+  bool toggleAlarm = alarmButton.update(mode == Mode::CLOCK, menu, menuShortReleased,
+                                        menuLongPressed, getAlarm().enabled);
+
   if (mode == Mode::RINGING) {
-    // MENU dismisses for good (no reschedule); EXIT snoozes. Next
-    // phase these swap to their final roles (MENU = alarm on/off,
-    // EXIT = snooze) once dedicated hardware buttons exist.
-    if (menu) {
+    // MENU dismisses for good (no reschedule). Web alerts are
+    // one-shot notifications, not scheduled alarms, so EXIT/Snooze
+    // also dismisses them immediately instead of creating a snooze
+    // that could start them again later.
+    if (menu || (exitPressed && webAlertActive)) {
       dismissAlarm(now);
     } else if (exitPressed && !isSnoozing) {
       // Bank the just-finished ringing segment before the snooze pause
@@ -312,7 +397,7 @@ void loop() {
       snoozeCount++;
       isSnoozing = true;
       digitalWrite(POWER_LED, LOW);
-      updateAlarmSound(false); // same reasoning as dismissAlarm() — stop before the partial refresh below
+      stopAlarmSoundNow(); // stop before the partial refresh below
       updateWakeSnoozeIconsPartial(snoozeCount);
     }
 
@@ -334,7 +419,10 @@ void loop() {
       // (including snooze pauses), so snoozing past the auto-off
       // interval would dismiss the alarm even though it wasn't ringing
       // at that moment.
-      if (!isSnoozing) {
+      // "Ring mode" = Continuous skips auto-off entirely: the alarm
+      // keeps ringing (and re-rings after every snooze) until MENU
+      // dismisses it. Explicit request.
+      if (!isSnoozing && !getRingContinuous()) {
         unsigned long autoOffMs = (unsigned long)getAutoOffMinutes() * 60000UL;
         unsigned long ringingElapsedMs = ringingAccumulatedMs + (millis() - ringingSessionStartMillis);
         if (ringingElapsedMs >= autoOffMs) {
@@ -362,9 +450,18 @@ void loop() {
         updateSettingsRowPartial(index);
       } else if (confPressed) {
         settingsCommitEdit();
-        syncTime();               // in case the timezone setting was the one just committed
         invalidatePreloadedSound(); // in case the Sound setting was the one just committed
-        updateSettingsRowPartial(index);
+        // Committing Language changes every other
+        // row's label/tab/values language, so a single-row refresh isn't
+        // enough — redraw the whole screen (labels + tabs + values all
+        // switch together).
+        if (getSettingsItem(index).languageStyle ||
+            getSettingsItem(index).type == SettingType::TimeZoneRegion ||
+            getSettingsItem(index).type == SettingType::TimeZoneCity) {
+          drawSettingsScreen();
+        } else {
+          updateSettingsRowPartial(index);
+        }
       } else if (exitPressed) {
         settingsCancelEdit();
         updateSettingsRowPartial(index);
@@ -375,9 +472,8 @@ void loop() {
         // EXIT/cancel does. Explicit request: the current value should
         // be saved, not lost, if MENU is pressed mid-edit.
         settingsCommitEdit();
-        syncTime();
         invalidatePreloadedSound();
-        exitSettingsToClock(now);
+        exitSettingsToClock(now); // full redraw anyway — flags all labels/date in the new language
       }
     } else {
       if (up || down) {
@@ -409,10 +505,13 @@ void loop() {
           if (strcmp(selectedItem.label, "WiFi") == 0) {
             mode = Mode::WIFI_SETUP;
             wifiSetupCancelable = true; // entered from a working Settings screen, EXIT can cancel back to it
+            webAdminSuspend(); // the captive portal needs port 80 for itself
             beginWifiSetup();
             drawWifiSetupScreen();
           } else {
             mode = Mode::UPLOAD;
+            // Sound uploads share the always-on admin server; entering
+            // this mode only changes the on-device QR/status screen.
             beginSoundUpload();
             lastDrawnUploadStatus = getSoundUploadStatusLine();
             drawUploadScreen();
@@ -440,15 +539,11 @@ void loop() {
       } else if (menu) {
         // MENU (Alarm on/off), not EXIT (Snooze) — exiting Settings
         // used to be bound to EXIT; moved here per explicit request.
-        // No suppressExitButtonRelease()-style guard needed: unlike
-        // EXIT, menuButtonPressed() is a plain press-edge trigger with
-        // no release/long-press-based action of its own it could
-        // spuriously re-fire once back in Mode::CLOCK (see Controls.h).
+        // A press that began in Settings cannot toggle an alarm after exiting.
         exitSettingsToClock(now);
       }
     }
   } else if (mode == Mode::UPLOAD) {
-    handleSoundUpload();
     String status = getSoundUploadStatusLine();
     if (status != lastDrawnUploadStatus) {
       lastDrawnUploadStatus = status;
@@ -468,7 +563,7 @@ void loop() {
       mode = Mode::SETTINGS;
       drawSettingsScreen();
     } else {
-      if (menu) {
+      if (toggleAlarm) {
         bool wasEnabled = getAlarm().enabled;
         setAlarmEnabled(!wasEnabled);
         // Turning the alarm ON from the clock face (not mid-edit) shows
@@ -480,8 +575,9 @@ void loop() {
           showingAlarmCountdown = true;
           alarmCountdownShownAtMillis = millis();
         }
-        AlarmTime shown = editingAlarm ? getAlarmDraft() : getAlarm();
-        updateAlarmIconPartial(now, shown.hour, shown.minute, getAlarm().enabled, editingAlarm,
+        AlarmTime shown = editingAlarm ? getAlarmDraft() : displayedAlarm(now);
+        bool shownEnabled = editingAlarm ? getAlarm().enabled : shown.enabled;
+        updateAlarmIconPartial(now, shown.hour, shown.minute, shownEnabled, editingAlarm,
                                 showingAlarmCountdown, editingAlarmHour);
       }
 
@@ -515,7 +611,8 @@ void loop() {
       } else if (editingAlarm && exitPressed) {
         cancelAlarmEdit();
         editingAlarm = false;
-        updateAlarmIconPartial(now, getAlarm().hour, getAlarm().minute, getAlarm().enabled, false, false, false);
+        AlarmTime shown = displayedAlarm(now);
+        updateAlarmIconPartial(now, shown.hour, shown.minute, shown.enabled, false, false, false);
       } else if (!editingAlarm && exitLongPressed) {
         // Long-press (≥800ms, fires once while still held): toggle the
         // wake-up light as a manual night light.
@@ -532,10 +629,12 @@ void loop() {
         editingAlarm = false;
         showingAlarmCountdown = true;
         alarmCountdownShownAtMillis = millis();
-        updateAlarmIconPartial(now, getAlarm().hour, getAlarm().minute, getAlarm().enabled, false, true, false);
+        AlarmTime shown = displayedAlarm(now);
+        updateAlarmIconPartial(now, shown.hour, shown.minute, shown.enabled, false, true, false);
       } else if (showingAlarmCountdown && millis() - alarmCountdownShownAtMillis >= kAlarmCountdownDisplayMs) {
         showingAlarmCountdown = false;
-        updateAlarmIconPartial(now, getAlarm().hour, getAlarm().minute, getAlarm().enabled, false, false, false);
+        AlarmTime shown = displayedAlarm(now);
+        updateAlarmIconPartial(now, shown.hour, shown.minute, shown.enabled, false, false, false);
       }
 
       if (timeTick) {
@@ -549,7 +648,8 @@ void loop() {
         bool dueForFullRefresh = lastDrawnMinute == -1 ||
                                   millis() - lastFullRefreshMillis >= kFullRefreshIntervalMs;
         if (dueForFullRefresh) {
-          drawFullClockFace(now, getAlarm().hour, getAlarm().minute, getAlarm().enabled);
+          AlarmTime shown = displayedAlarm(now);
+          drawFullClockFace(now, shown.hour, shown.minute, shown.enabled);
           lastFullRefreshMillis = millis();
           lastDrawnMinute = now.tm_min;
           lastDrawnWifiConnected = isWifiConnected();
@@ -581,15 +681,10 @@ void loop() {
   // explicit report that it used to fade out from under them
   // mid-interaction. See Light.h/.cpp for how the grace period once
   // this goes false again works.
-  bool frontlightKeepAlive =
-      mode == Mode::SETTINGS || mode == Mode::UPLOAD || mode == Mode::WIFI_SETUP || editingAlarm || showingAlarmCountdown;
+bool frontlightKeepAlive = mode == Mode::SETTINGS || mode == Mode::UPLOAD || mode == Mode::WIFI_SETUP || editingAlarm || showingAlarmCountdown;
   updateLight(now, ringingNow, frontlightKeepAlive);
 
-  // Skipped during an active upload: handleSoundUpload() only makes
-  // progress on the transfer once per loop() iteration, so a fixed
-  // 10ms delay here caps upload throughput to roughly one TCP chunk
-  // per 10ms regardless of how fast the network/SD card could
-  // actually go — button-debounce timing (the reason for the delay
-  // elsewhere) doesn't matter in this mode, only EXIT is polled.
-  if (mode != Mode::UPLOAD) delay(10);
+  // Skipped during an active upload so incoming audio chunks can be
+  // serviced without an extra delay.
+    if (mode != Mode::UPLOAD) delay(10);
 }

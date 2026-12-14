@@ -6,6 +6,7 @@
 
 #include "EpaperDisplay.h"
 #include "TimeSync.h"
+#include "UiStrings.h"
 #include "WebPortalStyle.h"
 
 namespace {
@@ -16,7 +17,7 @@ WebServer server(80);
 DNSServer dnsServer;
 bool handlersRegistered = false;
 
-String statusLine = "Waiting for connection";
+String statusLine = strings().wifiWaiting;
 String lastScanHtml; // populated by handleScan(); empty until the user scans at least once
 bool connecting = false;
 unsigned long connectStartMs = 0;
@@ -94,7 +95,7 @@ void handleConnect() {
   WiFi.begin(pendingSsid.c_str(), pendingPassword.c_str());
   connecting = true;
   connectStartMs = millis();
-  statusLine = "Connecting to " + pendingSsid + "...";
+  statusLine = String(strings().wifiConnectingPrefix) + pendingSsid + "...";
   updateWifiSetupStatusPartial();
   server.sendHeader("Location", "/");
   server.send(303);
@@ -123,7 +124,7 @@ void onWifiEvent(WiFiEvent_t event) {
 } // namespace
 
 void beginWifiSetup() {
-  statusLine = "Waiting for connection";
+  statusLine = strings().wifiWaiting;
   connecting = false;
   connectedFlag = false;
   lastScanHtml = "";
@@ -168,13 +169,13 @@ void handleWifiSetup() {
 
   if (WiFi.status() == WL_CONNECTED) {
     saveWifiCredentials(pendingSsid, pendingPassword);
-    statusLine = "Connected!";
+    statusLine = strings().wifiConnected;
     connecting = false;
     connectedFlag = true;
     updateWifiSetupStatusPartial();
     Serial.printf("[WifiSetup] Connected to %s\n", pendingSsid.c_str());
   } else if (millis() - connectStartMs >= kConnectTimeoutMs) {
-    statusLine = "Connection failed";
+    statusLine = strings().wifiFailed;
     connecting = false;
     WiFi.disconnect(); // stop the failed STA attempt; the AP itself stays up
     updateWifiSetupStatusPartial();

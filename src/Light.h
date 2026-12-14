@@ -2,7 +2,7 @@
 
 #include <time.h>
 
-// Single WS2805 (RGB+CCT) LED strip split into two pixel segments (see
+// Single WS2812B (RGB) LED strip split into two pixel segments (see
 // Light.cpp): a wake-up light (ramps up automatically before the
 // alarm, per the Settings menu's Light tab — On/Off, Intensity,
 // Duration — and doubles as a manual night light via EXIT long-press)
@@ -10,6 +10,24 @@
 // 30s). Same self-contained-module pattern as Sound.cpp.
 
 void initLight();
+
+int getWakeupLightColor();
+bool setWakeupLightColor(int preset);
+int getWakeupLightColorCount();
+const char *getWakeupLightColorLabel(int preset);
+const char *getWakeupLightColorSwatch(int preset);
+
+int getNightlightColor();
+bool setNightlightColor(int preset);
+int getNightlightColorCount();
+const char *getNightlightColorLabel(int preset);
+const char *getNightlightColorSwatch(int preset);
+
+int getFrontlightColor();
+bool setFrontlightColor(int preset);
+int getFrontlightColorCount();
+const char *getFrontlightColorLabel(int preset);
+const char *getFrontlightColorSwatch(int preset);
 
 // Call once per loop() iteration (like updateAlarmSound()) — resolves
 // both segments' state and pushes it to the strip only when something
@@ -25,7 +43,7 @@ void initLight();
 void updateLight(const struct tm &now, bool ringing, bool frontlightKeepAlive);
 
 // EXIT short-press in Mode::CLOCK. Behavior depends on the "Frontlight
-// mode" Settings item (System tab):
+// mode" Settings item (Light tab):
 // - Auto: (re)arms the frontlight segment at full brightness for
 //   kFrontlightOnMs (restarts the window if already lit), then fades
 //   out over kFrontlightFadeMs — unless frontlightKeepAlive (see
