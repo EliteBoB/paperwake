@@ -41,7 +41,7 @@ constexpr int16_t kSeparatorGapWidth = 62;
 constexpr int16_t kClockTimeBoxX = 0;
 constexpr int16_t kClockTimeBoxY = 40;
 constexpr int16_t kClockTimeBoxW = 580;
-constexpr int16_t kClockTimeBoxH = 190;
+constexpr int16_t kClockTimeBoxH = 220;
 
 // Round separator dots between HH and MM (Figma "Group 1": two
 // r~18 circles in a 37x91 box). X is computed at draw time (see
@@ -121,7 +121,7 @@ constexpr int16_t kWakeTimeBaselineY = 221;      // ticking current time
 // a minute without touching the rest of the wake screen.
 constexpr int16_t kWakeTimeBoxX = 0;
 constexpr int16_t kWakeTimeBoxY = 170;
-constexpr int16_t kWakeTimeBoxW = 230;
+constexpr int16_t kWakeTimeBoxW = 264;
 constexpr int16_t kWakeTimeBoxH = 60;
 
 // ZZZ snooze-count icons (Figma "sleep 1"/"sleep 2": two 50x50 boxes
@@ -137,7 +137,7 @@ constexpr int16_t kWakeSleepIconMaxCount = 10; // safety bound, plenty of screen
 // the snooze count changes without redrawing the whole wake screen.
 constexpr int16_t kWakeSleepIconBoxX = kWakeSleepIconX;
 constexpr int16_t kWakeSleepIconBoxY = kWakeSleepIconY;
-constexpr int16_t kWakeSleepIconBoxW = kWakeSleepIconPitch * kWakeSleepIconMaxCount;
+constexpr int16_t kWakeSleepIconBoxW = kScreenW - kWakeSleepIconBoxX;
 constexpr int16_t kWakeSleepIconBoxH = kWakeSleepIconSize;
 
 // Rightward shift applied to every settings-screen X coordinate below
@@ -177,6 +177,7 @@ constexpr int16_t kSettingsTabAlarmX = 47 + kSettingsXShift;
 constexpr int16_t kSettingsTabSoundX = 164 + kSettingsXShift;  // 47 + "Alarm" selected width (101) + 16
 constexpr int16_t kSettingsTabLightX = 287 + kSettingsXShift;  // 164 + "Sound" selected width (107) + 16
 constexpr int16_t kSettingsTabSystemX = 388 + kSettingsXShift; // 287 + "Light" selected width (85) + 16
+constexpr int16_t kSettingsTabPowerX = 510 + kSettingsXShift;
 
 // Rows: label left-aligned at X=47, value right-aligned. Right edge
 // set to match the "System" tab's own right edge in its regular
@@ -227,5 +228,12 @@ constexpr int16_t kWifiSetupTitleBaselineY = 51; // matches kUploadTitleBaseline
 constexpr int16_t kWifiSetupSsidBaselineY = 95;
 constexpr int16_t kWifiSetupPasswordBaselineY = 130;
 constexpr int16_t kWifiSetupStatusBaselineY = 180; // matches kUploadStatusBaselineY
+
+// Step-by-step first-setup instructions, drawn between the status line
+// and the bottom edge — the area left free under the left text column
+// (the QR code occupies the right side). The EXIT hint is right-aligned
+// under the QR code to keep this area clear.
+constexpr int16_t kWifiSetupStep1BaselineY = 203;
+constexpr int16_t kWifiSetupStep2BaselineY = 226;
 
 } // namespace ClockLayout

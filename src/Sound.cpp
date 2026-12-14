@@ -5,9 +5,11 @@
 #include <AudioFileSourceSD.h>
 #include <AudioGeneratorMP3.h>
 #include <AudioGeneratorWAV.h>
-#include <AudioOutputI2S.h>
+#include <AudioOutput.h>
+#include <ESP_I2S.h>
 #include <SD.h>
 #include <atomic>
+#include <string.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <math.h>
@@ -20,13 +22,90 @@
 
 namespace {
 
-// Only used to prime the I2S peripheral at boot (see initSound()) —
-// actual playback (file or fallback) runs at whatever rate the source
-// declares; AudioOutputI2S reconfigures the I2S hardware per session
-// via ESP8266Audio's own I2S driver handling, which (unlike the
-// Arduino I2S wrapper class used before switching to ESP8266Audio)
-// handles rates like 44.1/48kHz natively.
+// Default I2S sample rate used to prime the output at boot; the decoder
+// selects the source's rate before playback starts.
 constexpr int kSampleRate = 16000;
+
+std::atomic<bool> immediateStopRequested{false};
+
+class ArduinoI2SAudioOutput : public AudioOutput {
+ public:
+  ArduinoI2SAudioOutput() {
+    hertz = kSampleRate;
+    bps = 16;
+    channels = 2;
+    SetGain(1.0f);
+  }
+
+  bool SetPinout(int bclkPin, int wsPin, int dataPin) {
+    if (started || bclkPin < 0 || wsPin < 0 || dataPin < 0) return false;
+    bclk = bclkPin;
+    ws = wsPin;
+    data = dataPin;
+    pinoutConfigured = true;
+    return true;
+  }
+
+  bool SetRate(int sampleRate) override {
+    if (sampleRate <= 0) return false;
+    if (hertz == sampleRate) return true;
+    hertz = sampleRate;
+    return !started || restart();
+  }
+
+  bool SetBitsPerSample(int bits) override {
+    if (bits != 8 && bits != 16) return false;
+    bps = bits;
+    return true;
+  }
+
+  bool SetChannels(int channelCount) override {
+    if (channelCount < 1 || channelCount > 2) return false;
+    channels = channelCount;
+    return true;
+  }
+
+  bool begin() override {
+    if (!pinoutConfigured) return false;
+    if (started && !stop()) return false;
+    i2s.setPins(bclk, ws, data);
+    started = i2s.begin(I2S_MODE_STD, hertz, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
+    return started;
+  }
+
+  bool ConsumeSample(int16_t sample[2]) override {
+    if (immediateStopRequested.load(std::memory_order_relaxed)) {
+      stop();
+      return false;
+    }
+    if (!started) return false;
+    int16_t stereo[2] = {sample[LEFTCHANNEL], sample[RIGHTCHANNEL]};
+    MakeSampleStereo16(stereo);
+    stereo[LEFTCHANNEL] = Amplify(stereo[LEFTCHANNEL]);
+    stereo[RIGHTCHANNEL] = Amplify(stereo[RIGHTCHANNEL]);
+    return i2s.write(stereo, sizeof(stereo)) == sizeof(stereo);
+  }
+
+  bool stop() override {
+    SetGain(0.0f);
+    if (!started) return true;
+    started = false;
+    return i2s.end();
+  }
+
+ private:
+  bool restart() {
+    if (!stop()) return false;
+    return begin();
+  }
+
+  I2SClass i2s;
+  int8_t bclk = -1;
+  int8_t ws = -1;
+  int8_t data = -1;
+  bool pinoutConfigured = false;
+  bool started = false;
+};
 
 // Volume-percent -> linear-gain curve exponent (gain = volumeFraction
 // ^ kVolumeCurveExponent). Was a plain cube (3) — reported live as
@@ -77,73 +156,50 @@ bool soundInitialized = false;
 // how often/how audible the resulting stutter is. See
 // project_paperwake_backlog.md for the underlying architectural issue
 // (any blocking display call starves audio feeding) this only mitigates.
-AudioOutputI2S audioOut(0, AudioOutputI2S::EXTERNAL_I2S, 32);
+ArduinoI2SAudioOutput audioOut;
 
-// Sample rate all 4 built-in sound loops were recorded at (see
-// tools/gen_builtin_sound_loops.py's TARGET_SR) — matches
-// BuiltinSounds.h's raw PCM data, handed to AudioGeneratorPCMLoop
-// unchanged.
-constexpr int kBuiltinSoundSampleRate = 16000;
-
-// Plays a mono 16-bit PCM buffer (read directly from flash — a
-// BuiltinSounds.h array, reinterpreted as int16_t; ESP32 is
-// little-endian, same as the WAV data it was generated from, so this
-// is a safe direct read, no copy needed) on an endless loop, wrapping
-// straight from the last sample back to the first with no gap and no
-// restart — unlike AudioGeneratorMP3/WAV, loop() never returns false
-// (there is no "end of clip" from the caller's perspective), so
-// audioTaskFn()'s usual EOF-restart logic never fires for this
-// generator. This is what actually makes the built-in ambient loops
-// (Birds/Brook/Ocean/Rain) gapless: their *content* was already
-// engineered to loop seamlessly (tools/gen_builtin_sound_loops.py's
-// crossfade splice), but two earlier approaches each reintroduced a
-// gap of their own, both confirmed live — (1) tearing down and
-// recreating an AudioGeneratorMP3 every ~11s to replay it (fixed by
-// this class existing at all), then (2) even with this class, MP3
-// itself turned out to be the remaining problem: encoding/decoding
-// through MP3 (a block codec, 1152 samples/frame) pads the stream with
-// encoder/decoder delay, shifting the precisely-aligned crossfade seam
-// by a measured ~1,825 samples. Storing raw PCM instead (no codec
-// round-trip at all) removes that source of imprecision too.
 class AudioGeneratorPCMLoop : public AudioGenerator {
  public:
-  bool begin(const int16_t *samplesIn, size_t sampleCountIn, int sampleRate, AudioOutput *out) {
-    if (!samplesIn || sampleCountIn == 0 || !out) return false;
-    samples = samplesIn;
-    sampleCount = sampleCountIn;
-    pos = 0;
+  bool begin(const uint8_t *data, size_t byteCount, AudioOutput *out) {
+    if (!data || !byteCount || byteCount % 2 || !out) return false;
+    samples = data;
+    size = byteCount;
+    position = 0;
     output = out;
-    output->SetRate(sampleRate);
-    output->SetBitsPerSample(16);
-    output->SetChannels(1);
-    if (!output->begin()) return false;
+    if (!output->SetRate(16000) || !output->SetBitsPerSample(16) ||
+        !output->SetChannels(1) || !output->begin()) return false;
     running = true;
     return true;
   }
+
   bool loop() override {
     if (!running) return false;
-    int16_t sample[2];
-    while (running) {
-      sample[AudioOutput::LEFTCHANNEL] = samples[pos];
-      sample[AudioOutput::RIGHTCHANNEL] = 0;
-      if (!output->ConsumeSample(sample)) break; // I2S momentarily full — retry next call, not an error
-      pos++;
-      if (pos >= sampleCount) pos = 0; // the seamless wraparound this class exists for
+    // Bound each call so the audio task can process stop requests promptly.
+    for (int i = 0; i < 256; i++) {
+      uint8_t bytes[2];
+      memcpy_P(bytes, samples + position, sizeof(bytes));
+      uint16_t bits = static_cast<uint16_t>(bytes[0]) |
+                      (static_cast<uint16_t>(bytes[1]) << 8);
+      int16_t sample[2] = {static_cast<int16_t>(bits), 0};
+      if (!output->ConsumeSample(sample)) break;
+      position += sizeof(bytes);
+      if (position == size) position = 0;
     }
     return true;
   }
+
   bool stop() override {
     if (!running) return true;
     running = false;
-    output->stop();
-    return true;
+    return output->stop();
   }
+
   bool isRunning() override { return running; }
 
  private:
-  const int16_t *samples = nullptr;
-  size_t sampleCount = 0;
-  size_t pos = 0;
+  const uint8_t *samples = nullptr;
+  size_t size = 0;
+  size_t position = 0;
 };
 
 // AudioFileSource base pointer — holds either an AudioFileSourceSD
@@ -157,15 +213,10 @@ AudioFileSource *fileSource = nullptr;
 AudioFileSourceBuffer *bufferedSource = nullptr;
 AudioGeneratorWAV *wavGenerator = nullptr;
 AudioGeneratorMP3 *mp3Generator = nullptr;
-AudioGeneratorPCMLoop *pcmLoopGenerator = nullptr; // built-in sounds only, see startBuiltinSoundPlayback()
+AudioGeneratorPCMLoop *pcmGenerator = nullptr;
 AudioGenerator *activeGenerator = nullptr; // points at whichever of the above is in use, or null when not playing
 bool activeIsMp3 = false;
-String activeFilePath; // "/sounds/<file>" currently playing, or "" (embedded clip — Tone or a built-in sound)
-// Which built-in embedded sound (Birds/Brook/Ocean/Rain) is currently
-// playing, or "" if none — distinguishes that case from the true Tone
-// fallback, which also leaves activeFilePath empty. Purely informational
-// (activeSourceLabel() below) now that AudioGeneratorPCMLoop makes the
-// EOF-restart path below unreachable for built-in sounds.
+String activeFilePath; // "/sounds/<file>" currently playing, or "" for embedded audio
 String activeBuiltinSound;
 
 // Written by updateAlarmSound() on the main/loop() task, read by
@@ -175,6 +226,11 @@ String activeBuiltinSound;
 // caching/reordering the read across loop iterations, not because a
 // torn read/write is otherwise possible.
 std::atomic<bool> desiredPlaying{false};
+// Set false whenever a new playback session starts and true after
+// stopAlarmSoundNow()'s teardown has completed (or while idle). Allows
+// dismissal callers to wait for the dedicated audio task instead of
+// merely flipping desiredPlaying and hoping it has processed the signal.
+std::atomic<bool> audioStopped{true};
 // Set false the moment a new session starts, true only once real
 // decoded audio has actually been pushed into the I2S DMA queue (see
 // audioTaskFn's eager first-fill call below) — lets updateAlarmSound()
@@ -188,6 +244,9 @@ std::atomic<bool> audioAudible{false};
 // (or the set of files on SD) might have changed. Consumed (exchanged
 // back to false) by audioTaskFn's idle-state preload logic below.
 std::atomic<bool> preloadNeeded{true};
+std::atomic<bool> soundOverrideActive{false};
+char soundOverrideName[48] = {};
+portMUX_TYPE soundOverrideMux = portMUX_INITIALIZER_UNLOCKED;
 TaskHandle_t audioTaskHandle = nullptr;
 
 // Current output gain for a session that's been playing `elapsedSec`
@@ -219,8 +278,8 @@ void teardownFilePlayback() {
   wavGenerator = nullptr;
   delete mp3Generator;
   mp3Generator = nullptr;
-  delete pcmLoopGenerator; // the sample data itself lives in flash (BuiltinSounds.h), nothing else to free
-  pcmLoopGenerator = nullptr;
+  delete pcmGenerator;
+  pcmGenerator = nullptr;
   delete bufferedSource;
   bufferedSource = nullptr;
   delete fileSource;
@@ -228,8 +287,7 @@ void teardownFilePlayback() {
   activeGenerator = nullptr;
 }
 
-// For log lines only — describes whichever of the three sources
-// (SD file / built-in embedded loop / true Tone fallback) is active.
+// For log lines only — describes the SD file or embedded sound.
 const char *activeSourceLabel() {
   if (activeFilePath.length()) return activeFilePath.c_str();
   if (activeBuiltinSound.length()) return activeBuiltinSound.c_str();
@@ -272,9 +330,8 @@ bool startFilePlayback(const char *path, bool isMp3) {
   return ok;
 }
 
-// (Re)starts playback of an embedded (flash-resident, PROGMEM) MP3
-// clip — used for both the fallback tone and the built-in ambient
-// loops below. `label` is only for the timing log line.
+// (Re)starts playback of an embedded (flash-resident, PROGMEM) MP3.
+// `label` is only for the timing log line.
 bool startEmbeddedPlayback(const uint8_t *data, uint32_t len, const char *label) {
   unsigned long t0 = millis();
   fileSource = new AudioFileSourcePROGMEM(data, len);
@@ -304,46 +361,24 @@ bool startEmbeddedPlayback(const uint8_t *data, uint32_t len, const char *label)
 // card required" guarantee the generated tone used to provide.
 bool startFallbackTonePlayback() { return startEmbeddedPlayback(kFallbackToneMp3, kFallbackToneMp3Len, "Tone"); }
 
-bool isBuiltinSoundName(const String &name) {
-  return name == "Birds" || name == "Brook" || name == "Ocean" || name == "Rain";
-}
-
-// The 4 built-in ambient loops (Birds/Brook/Ocean/Rain) — same
-// "always available, no SD card required" reasoning as the fallback
-// tone above, plus each is pre-processed (see
-// tools/gen_builtin_sound_loops.py) into a seamlessly-loopable clip and
-// embedded as raw PCM (BuiltinSounds.h, not MP3 — see that generator
-// script's docstring for why), played back via AudioGeneratorPCMLoop
-// directly from flash, no decode step needed at all. Checked *before*
-// the SD-file lookup in loadSelectedSound() below, by exact name match
-// against getSelectedSoundFile() — "Birds" etc. are synthetic entries
-// in the Sound picker, not real SD filenames (see SettingsMenu.cpp's
-// refreshSoundChoiceList()).
 bool startBuiltinSoundPlayback(const String &name) {
-  const uint8_t *pcmBytes = nullptr;
-  uint32_t sampleCount = 0;
-  if (name == "Birds") {
-    pcmBytes = kBirdsPcm;
-    sampleCount = kBirdsSampleCount;
-  } else if (name == "Brook") {
-    pcmBytes = kBrookPcm;
-    sampleCount = kBrookSampleCount;
-  } else if (name == "Ocean") {
-    pcmBytes = kOceanPcm;
-    sampleCount = kOceanSampleCount;
-  } else if (name == "Rain") {
-    pcmBytes = kRainPcm;
-    sampleCount = kRainSampleCount;
-  } else {
+  const uint8_t *data = nullptr;
+  size_t size = 0;
+  if (name == "Birds") { data = kBirdsPcm; size = sizeof(kBirdsPcm); }
+  else if (name == "Brook") { data = kBrookPcm; size = sizeof(kBrookPcm); }
+  else if (name == "Ocean") { data = kOceanPcm; size = sizeof(kOceanPcm); }
+  else if (name == "Rain") { data = kRainPcm; size = sizeof(kRainPcm); }
+  else return false;
+
+  pcmGenerator = new AudioGeneratorPCMLoop();
+  activeGenerator = pcmGenerator;
+  if (!pcmGenerator->begin(data, size, &audioOut)) {
+    Serial.printf("[Sound] Failed to start embedded sound '%s'\n", name.c_str());
+    teardownFilePlayback();
     return false;
   }
-  pcmLoopGenerator = new AudioGeneratorPCMLoop();
-  activeGenerator = pcmLoopGenerator;
-  bool ok = pcmLoopGenerator->begin(reinterpret_cast<const int16_t *>(pcmBytes), sampleCount, kBuiltinSoundSampleRate,
-                                     &audioOut);
-  Serial.printf("[Sound] startBuiltinSoundPlayback(%s) ok=%d\n", name.c_str(), ok);
-  if (!ok) teardownFilePlayback();
-  return ok;
+  activeBuiltinSound = name;
+  return true;
 }
 
 // Repeatedly pumps activeGenerator->loop() right after (re)starting a
@@ -415,18 +450,18 @@ void loadSelectedSound() {
   activeBuiltinSound = "";
   // getSelectedSoundFile() is just a bare filename under /sounds/ (see
   // SettingsMenu.h) — "" means the user picked "Tone", i.e. the
-  // embedded fallback clip below. A handful of exact names (Birds/
-  // Brook/Ocean/Rain) are synthetic entries meaning one of the
-  // built-in embedded ambient loops instead — checked first, before
-  // ever touching the SD card, same as "Tone".
+  // embedded fallback clip below.
   String selected = getSelectedSoundFile();
-  if (isBuiltinSoundName(selected)) {
-    if (startBuiltinSoundPlayback(selected)) {
-      activeBuiltinSound = selected;
-    } else {
-      Serial.println("[Sound] Failed to start built-in sound — falling back to embedded tone clip");
-      startFallbackTonePlayback();
-    }
+  if (soundOverrideActive.load(std::memory_order_acquire)) {
+    char overrideName[sizeof(soundOverrideName)];
+    portENTER_CRITICAL(&soundOverrideMux);
+    memcpy(overrideName, soundOverrideName, sizeof(overrideName));
+    portEXIT_CRITICAL(&soundOverrideMux);
+    overrideName[sizeof(overrideName) - 1] = '\0';
+    selected = overrideName;
+  }
+  if (selected == "Birds" || selected == "Brook" || selected == "Ocean" || selected == "Rain") {
+    if (!startBuiltinSoundPlayback(selected)) startFallbackTonePlayback();
     primeAudioBuffer();
     sdUnlock();
     return;
@@ -540,6 +575,7 @@ void audioTaskFn(void *) {
 
     if (!playing) {
       if (wasPlaying) {
+        audioStopped.store(false, std::memory_order_relaxed);
         // A ringing session just ended (dismiss/snooze/auto-off).
         // Drop back to idle priority *before* doing anything else —
         // in particular before teardownFilePlayback() below, whose
@@ -549,9 +585,12 @@ void audioTaskFn(void *) {
         // on loopTask right after calling updateAlarmSound(false).
         vTaskPrioritySet(NULL, kAudioTaskIdlePriority);
         teardownFilePlayback();
+        audioStopped.store(true, std::memory_order_relaxed);
         wasPlaying = false;
         preloaded = false;
         preloadNeeded.store(true, std::memory_order_relaxed);
+      } else {
+        audioStopped.store(true, std::memory_order_relaxed);
       }
 
       // Background preload: keeps a session open+primed+silent so the
@@ -560,14 +599,21 @@ void audioTaskFn(void *) {
       // at kAudioTaskIdlePriority (see above), so this — including its
       // rare multi-second slow-SD-read worst case (see
       // project_paperwake_backlog.md) — can never delay the UI.
-      if (preloadNeeded.exchange(false, std::memory_order_relaxed)) {
+      // A stop request must remain set until the next playback starts.
+      // Preloading while it is set would immediately shut down I2S.
+      if (!immediateStopRequested.load(std::memory_order_relaxed) &&
+          preloadNeeded.exchange(false, std::memory_order_relaxed)) {
         if (preloaded) teardownFilePlayback(); // stale — selection changed since the last preload
         preloaded = false;
         audioOut.SetGain(0.0f); // silent while preloaded — real gain gets set on actual resume
         loadSelectedSound();
-        preloaded = true;
-        Serial.printf("[Sound] preloaded (source=%s)\n",
-                      activeSourceLabel());
+        if (immediateStopRequested.load(std::memory_order_relaxed)) {
+          teardownFilePlayback();
+          preloadNeeded.store(true, std::memory_order_relaxed);
+        } else {
+          preloaded = activeGenerator != nullptr;
+          if (preloaded) Serial.printf("[Sound] preloaded (source=%s)\n", activeSourceLabel());
+        }
       }
 
       vTaskDelay(pdMS_TO_TICKS(20)); // nothing urgent to do — no need to poll tightly while idle
@@ -575,6 +621,7 @@ void audioTaskFn(void *) {
     }
 
     if (!wasPlaying) {
+      audioStopped.store(false, std::memory_order_relaxed);
       // Boost to ringing priority *before* anything else below — see
       // kAudioTaskRingingPriority's comment. Needed even on the fast
       // (preloaded) path: preloading itself always runs at idle
@@ -583,7 +630,8 @@ void audioTaskFn(void *) {
       vTaskPrioritySet(NULL, kAudioTaskRingingPriority);
       audioAudible.store(false, std::memory_order_relaxed);
       envelopeStartMs = millis();
-      if (preloaded) {
+      bool useOverride = soundOverrideActive.load(std::memory_order_acquire);
+      if (preloaded && !useOverride) {
         // Fast path: already open and primed from the background
         // preload above, just needs its real starting gain — set by
         // the per-iteration gain block right below, same iteration —
@@ -591,6 +639,8 @@ void audioTaskFn(void *) {
         // is the entire point.
         preloaded = false; // consumed
       } else {
+        if (preloaded) teardownFilePlayback();
+        preloaded = false;
         // Fallback: no preload was ready yet (e.g. the very first
         // alarm shortly after boot, before the background preload
         // above got a chance to run at all) — load synchronously here
@@ -634,18 +684,7 @@ void audioTaskFn(void *) {
       // `running`), but checking loop()'s return value directly is
       // correct for both either way.
       if (!activeGenerator->loop()) {
-        // Reached the end of the clip — restart it so it keeps
-        // sounding for the whole ringing session, not just once. Only
-        // SD files and the true Tone fallback ever reach this branch —
-        // built-in sounds (AudioGeneratorPCMLoop) never do, since their
-        // loop() never returns false in the first place (see its
-        // comment): the seamless repeat happens *inside* that
-        // generator via ring-buffer wraparound, with no restart at
-        // all, which is what actually made the built-in loops gapless
-        // (their audio content was already seamless — see
-        // tools/gen_builtin_sound_loops.py — but recreating the
-        // decoder here every ~11s reintroduced an audible pause of its
-        // own, reported live, before AudioGeneratorPCMLoop existed).
+        // Restart the clip so it sounds for the whole ringing session.
         String path = activeFilePath;
         bool isMp3 = activeIsMp3;
         bool wasFallback = !path.length();
@@ -674,71 +713,97 @@ void audioTaskFn(void *) {
 } // namespace
 
 void initSound() {
-  // Pin numbers persist as member fields across stop()/begin() cycles
-  // (verified from the library's own begin() implementation), so this
-  // only needs to run once, same as the old Arduino-I2S-class version.
+  // Keep ESP8266Audio for decoding, but use Arduino's IDF 5 I2S driver
+  // for output instead of ESP8266Audio's legacy I2S driver.
   bool pinsOk = audioOut.SetPinout(I2S_BCLK, I2S_LRC, I2S_DIN);
   soundInitialized = pinsOk;
   Serial.printf("[Sound] SetPinout()=%d BCLK=%d LRC=%d DIN=%d\n", pinsOk, I2S_BCLK, I2S_LRC, I2S_DIN);
-
-  // Prime the I2S peripheral once at boot with a real begin()/stop()
-  // cycle. SetPinout() above only *stores* the pin numbers — BCLK/LRC/
-  // DIN aren't actually routed to the I2S peripheral (via the GPIO
-  // matrix) until begin() runs, and stay floating until then. Reported
-  // symptom this fixes: an audible buzz through the amp specifically
-  // while the LED strip (src/Light.cpp) was fading, but only before
-  // the alarm had ever played a sound — consistent with floating
-  // BCLK/LRC/DIN picking up crosstalk from the strip's nearby data
-  // toggling, and consistent with i2s_driver_uninstall() (called by
-  // stop()) tearing down the DMA/driver but not the GPIO matrix
-  // routing itself, so once primed the pins stay actively driven
-  // (not floating) even while idle between alarms. Unverified against
-  // a datasheet/scope — a hypothesis from the reported behavior,
-  // confirm live that the buzz is gone even on the very first ever
-  // alarm after a fresh boot.
-  if (soundInitialized) {
-    audioOut.SetChannels(2);
-    audioOut.SetRate(kSampleRate);
-    audioOut.begin();
-    audioOut.stop();
-
-    // Pinned to core 1 — the SAME core Arduino's loopTask (running
-    // main.cpp's loop(), and therefore every blocking e-paper refresh)
-    // runs on. Originally pinned to core 0 instead, reasoning it'd be
-    // more "free" than core 1 — wrong in practice: core 0 already
-    // carries the ESP32-S3 WiFi stack's own background tasks, and
-    // adding continuous decode work there was enough to starve that
-    // core's idle task for 5+ straight seconds during real playback,
-    // panicking the task watchdog and rebooting the board mid-alarm
-    // (confirmed live via serial: repeated "task_wdt: ... IDLE0
-    // (CPU 0) ... Tasks currently running: CPU 0: AudioFeed" followed
-    // by a reboot). Core 1 doesn't have this problem: its idle task
-    // isn't even watchdog-monitored in this SDK config (only
-    // CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0 is set, confirmed from
-    // the installed sdkconfig.h).
-    //
-    // Priority is *dynamic*, not fixed — see kAudioTaskRingingPriority
-    // and kAudioTaskIdlePriority (just above audioTaskFn) for the
-    // current, final answer, and the values themselves for the full
-    // history of how this was arrived at (three earlier fixed-priority
-    // attempts, each confirmed live, each traded one starvation
-    // problem for a different one — dynamic priority was what actually
-    // resolved it: high only while genuinely needed — ringing —, idle
-    // otherwise). Created here at the idle priority, since the task
-    // always starts in the not-ringing state.
-    //
-    // 8192 bytes of stack: MP3 decoding via libmad is comparatively
-    // stack-hungry, matching the stack size ESP8266Audio's own
-    // examples use for a dedicated decode task.
-    BaseType_t taskOk =
-        xTaskCreatePinnedToCore(audioTaskFn, "AudioFeed", 8192, nullptr, kAudioTaskIdlePriority, &audioTaskHandle, 1);
-    Serial.printf("[Sound] audio feed task created=%d\n", taskOk == pdPASS);
+  if (!soundInitialized) {
+    Serial.println("[Sound] Invalid I2S pin configuration");
+    return;
   }
+
+  // Initialize once at boot so peripheral errors are reported before
+  // an alarm starts.
+  if (!audioOut.SetChannels(2) || !audioOut.SetBitsPerSample(16) || !audioOut.SetRate(kSampleRate) ||
+      !audioOut.begin()) {
+    Serial.println("[Sound] Failed to initialize modern I2S output");
+    soundInitialized = false;
+    return;
+  }
+  if (!audioOut.stop()) {
+    Serial.println("[Sound] Failed to stop I2S output after initialization");
+    soundInitialized = false;
+    return;
+  }
+
+  // Pinned to core 1 — the SAME core Arduino's loopTask (running
+  // main.cpp's loop(), and therefore every blocking e-paper refresh)
+  // runs on. Originally pinned to core 0 instead, reasoning it'd be
+  // more "free" than core 1 — wrong in practice: core 0 already
+  // carries the ESP32-S3 WiFi stack's own background tasks, and
+  // adding continuous decode work there was enough to starve that
+  // core's idle task for 5+ straight seconds during real playback,
+  // panicking the task watchdog and rebooting the board mid-alarm
+  // (confirmed live via serial: repeated "task_wdt: ... IDLE0
+  // (CPU 0) ... Tasks currently running: CPU 0: AudioFeed" followed
+  // by a reboot). Core 1 doesn't have this problem: its idle task
+  // isn't even watchdog-monitored in this SDK config (only
+  // CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0 is set, confirmed from
+  // the installed sdkconfig.h).
+  //
+  // Priority is *dynamic*, not fixed — see kAudioTaskRingingPriority
+  // and kAudioTaskIdlePriority (just above audioTaskFn) for the
+  // current, final answer, and the values themselves for the full
+  // history of how this was arrived at (three earlier fixed-priority
+  // attempts, each confirmed live, each traded one starvation
+  // problem for a different one — dynamic priority was what actually
+  // resolved it: high only while genuinely needed — ringing —, idle
+  // otherwise). Created here at the idle priority, since the task
+  // always starts in the not-ringing state.
+  //
+  // 8192 bytes of stack: MP3 decoding via libmad is comparatively
+  // stack-hungry, matching the stack size ESP8266Audio's own
+  // examples use for a dedicated decode task.
+  BaseType_t taskOk =
+      xTaskCreatePinnedToCore(audioTaskFn, "AudioFeed", 8192, nullptr, kAudioTaskIdlePriority, &audioTaskHandle, 1);
+  Serial.printf("[Sound] audio feed task created=%d\n", taskOk == pdPASS);
 }
 
 void updateAlarmSound(bool playing) {
   if (!soundInitialized) return;
+  if (playing) immediateStopRequested.store(false, std::memory_order_relaxed);
   desiredPlaying.store(playing, std::memory_order_relaxed);
+}
+
+void stopAlarmSoundNow() {
+  if (!soundInitialized) return;
+  immediateStopRequested.store(true, std::memory_order_relaxed);
+  audioStopped.store(false, std::memory_order_relaxed);
+  desiredPlaying.store(false, std::memory_order_relaxed);
+
+  constexpr unsigned long kStopTimeoutMs = 100;
+  unsigned long stopStartMs = millis();
+  while (!audioStopped.load(std::memory_order_relaxed) &&
+         millis() - stopStartMs < kStopTimeoutMs) {
+    delay(2);
+  }
+  if (!audioStopped.load(std::memory_order_relaxed)) {
+    Serial.println("[Sound] Timed out waiting for playback teardown");
+  }
+}
+
+void setSoundOverride(const String &filename) {
+  portENTER_CRITICAL(&soundOverrideMux);
+  strncpy(soundOverrideName, filename.c_str(), sizeof(soundOverrideName) - 1);
+  soundOverrideName[sizeof(soundOverrideName) - 1] = '\0';
+  portEXIT_CRITICAL(&soundOverrideMux);
+  soundOverrideActive.store(true, std::memory_order_release);
+}
+
+void clearSoundOverride() {
+  soundOverrideActive.store(false, std::memory_order_release);
+  preloadNeeded.store(true, std::memory_order_relaxed);
 }
 
 bool isAudioAudible() { return audioAudible.load(std::memory_order_relaxed); }

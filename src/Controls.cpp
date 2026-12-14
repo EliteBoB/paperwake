@@ -58,8 +58,8 @@ Button confBtn{ROTATE_CONF, "CONF"};
 Button encoderSwBtn{ENCODER_SW, "ENCODER_SW"};
 // Dedicated external "Snooze"/"Alarm on/off" buttons — merged with
 // exitBtn/menuBtn respectively (same pattern as encoderSwBtn above) in
-// exitButtonPressed()/exitButtonLongPressed()/exitButtonShortReleased()/
-// menuButtonPressed(), so main.cpp can't tell which physical button fired.
+// exitButtonPressed()/exitButtonLongPressed()/exitButtonShortReleased() and
+// the menu button functions, so main.cpp can't tell which physical button fired.
 Button snoozeBtn{SNOOZE_BTN, "SNOOZE"};
 Button alarmToggleBtn{ALARM_TOGGLE_BTN, "ALARM_TOGGLE"};
 
@@ -333,6 +333,20 @@ bool menuButtonPressed() {
   // by ||) — same reasoning as rotateConfPressed() above.
   bool fromBuiltIn = consume(menuBtn);
   bool fromExternal = consume(alarmToggleBtn);
+  return fromBuiltIn || fromExternal;
+}
+
+bool menuButtonLongPressed() {
+  pollAll();
+  bool fromBuiltIn = consumeLongPress(menuBtn);
+  bool fromExternal = consumeLongPress(alarmToggleBtn);
+  return fromBuiltIn || fromExternal;
+}
+
+bool menuButtonShortReleased() {
+  pollAll();
+  bool fromBuiltIn = consumeShortPress(menuBtn);
+  bool fromExternal = consumeShortPress(alarmToggleBtn);
   return fromBuiltIn || fromExternal;
 }
 

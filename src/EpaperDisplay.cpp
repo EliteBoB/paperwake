@@ -25,6 +25,8 @@
 #include "Icons.h"
 #include "WakeSubtitles.h"
 #include "SettingsMenu.h"
+#include "AlarmSettings.h"
+#include "UiStrings.h"
 #include "SoundUpload.h"
 #include "TimeSync.h"
 #include "WifiSetup.h"
@@ -39,10 +41,22 @@ GxEPD2_BW<GxEPD2_579_GDEY0579T93, GxEPD2_579_GDEY0579T93::HEIGHT> display(
 char timeBuf[6];    // "HH:MM", used by the alarm-ringing screen
 char hourBuf[3];    // "HH"
 char minuteBuf[3];  // "MM"
-char monthBuf[10];  // "SEPTEMBER"
+char monthBuf[12];  // "SETEMBRO"/"FEVEREIRO" (PT can need 10 chars >old 10 buf)
 char dayBuf[3];     // "21"
 char alarmBuf[6];   // "HH:MM"
-char countdownBuf[24]; // "23h 59min from now"
+char countdownBuf[32]; // "23h 59min from now"
+
+int displayHour(int hour) {
+  if (!get12HourTime()) return hour;
+  int converted = hour % 12;
+  return converted ? converted : 12;
+}
+
+const char *meridiem(int hour) { return hour < 12 ? "AM" : "PM"; }
+
+void formatTime(char *buf, size_t size, int hour, int minute) {
+  snprintf(buf, size, "%02d:%02d", displayHour(hour), minute);
+}
 
 // Minutes from `now` until the next occurrence of hour:minute (today
 // if still upcoming, tomorrow if already passed or exactly now).
@@ -56,6 +70,11 @@ int minutesUntil(const struct tm &now, int hour, int minute) {
 
 void formatCountdown(char *buf, size_t bufSize, const struct tm &now, int alarmHour, int alarmMinute) {
   int delta = minutesUntil(now, alarmHour, alarmMinute);
+  AlarmTime next;
+  int actualDelta;
+  if (getNextAlarm(now, next, actualDelta) && next.hour == alarmHour && next.minute == alarmMinute) {
+    delta = actualDelta;
+  }
   int hours = delta / 60;
   int minutes = delta % 60;
   if (hours > 0 && minutes > 0) {
@@ -74,7 +93,7 @@ void formatCountdown(char *buf, size_t bufSize, const struct tm &now, int alarmH
 // rather than hardcoded — harmless now that the time font is
 // monospace (every digit has the same xAdvance), but keeps this
 // correct if a proportional font is ever used again.
-void drawBigTimeText() {
+void drawBigTimeText(int hour) {
   int16_t hourEndX = drawWideText(display, kHourTextX, kClockTimeBaselineY, hourBuf,
                                    GoogleSansCode_SemiBold105pt7b, GxEPD_BLACK);
 
@@ -84,6 +103,30 @@ void drawBigTimeText() {
 
   drawWideText(display, hourEndX + kSeparatorGapWidth, kClockTimeBaselineY, minuteBuf,
                GoogleSansCode_SemiBold105pt7b, GxEPD_BLACK);
+  if (get12HourTime()) {
+    drawWideText(display, 510, 248, meridiem(hour), GoogleSansFlex_Regular12pt7b, GxEPD_BLACK);
+  }
+}
+
+void drawAlarmTime(int hour, bool bold) {
+  const WideFont &font = bold ? GoogleSansFlex_Bold14pt7b : GoogleSansFlex_Regular14pt7b;
+  int16_t regularWidth = measureWideText(alarmBuf, GoogleSansFlex_Regular14pt7b);
+  int16_t actualWidth = measureWideText(alarmBuf, font);
+  int16_t startX = kAlarmTextX + (regularWidth - actualWidth) / 2;
+  drawWideText(display, startX, kAlarmTextBaselineY, alarmBuf, font, GxEPD_BLACK);
+  if (get12HourTime()) {
+    drawWideText(display, kAlarmTextX + regularWidth + 4, kAlarmTextBaselineY, meridiem(hour),
+                 GoogleSansFlex_Regular9pt7b, GxEPD_BLACK);
+  }
+}
+
+void drawWakeTime(int hour) {
+  int16_t end = drawWideText(display, kWakeTextX, kWakeTimeBaselineY, timeBuf,
+                            GoogleSansCode_Medium31pt7b, GxEPD_BLACK);
+  if (get12HourTime()) {
+    drawWideText(display, end + 4, kWakeTimeBaselineY, meridiem(hour),
+                 GoogleSansFlex_Regular9pt7b, GxEPD_BLACK);
+  }
 }
 
 void toUpper(char *s) {
@@ -115,30 +158,32 @@ void drawBootLogo() {
 }
 
 void drawFullClockFace(const struct tm &now, int alarmHour, int alarmMinute, bool alarmEnabled) {
-  strftime(hourBuf, sizeof(hourBuf), "%H", &now);
+  snprintf(hourBuf, sizeof(hourBuf), "%02d", displayHour(now.tm_hour));
   strftime(minuteBuf, sizeof(minuteBuf), "%M", &now);
-  strftime(monthBuf, sizeof(monthBuf), "%B", &now);
+  // Locale-independent month name from Strings.h — strftime("%B") is
+  // stuck to the C locale's English names.
+  strncpy(monthBuf, strings().months[now.tm_mon], sizeof(monthBuf) - 1);
+  monthBuf[sizeof(monthBuf) - 1] = '\0';
   strftime(dayBuf, sizeof(dayBuf), "%d", &now);
   toUpper(monthBuf);
-  snprintf(alarmBuf, sizeof(alarmBuf), "%02d:%02d", alarmHour, alarmMinute);
+  formatTime(alarmBuf, sizeof(alarmBuf), alarmHour, alarmMinute);
 
   display.setFullWindow();
   display.firstPage();
   do {
     display.fillScreen(GxEPD_WHITE);
 
-    drawBigTimeText();
+    drawBigTimeText(now.tm_hour);
 
     display.drawBitmap(kBellIconX, kBellIconY,
                         alarmEnabled ? kBellIconBitmap : kBellDisabledIconBitmap,
                         kBellIconSize, kBellIconSize, GxEPD_BLACK);
-    drawWideText(display, kAlarmTextX, kAlarmTextBaselineY, alarmBuf,
-                 GoogleSansFlex_Regular14pt7b, GxEPD_BLACK);
+    drawAlarmTime(alarmHour, false);
 
     drawWideText(display, kDateMonthX, kDateLabelBaselineY, monthBuf,
                  GoogleSansFlex_Regular12pt7b, GxEPD_BLACK);
     drawWideText(display, kDateDayX, kDateDayBaselineY, dayBuf,
-                 GoogleSansCode_Medium44pt7b, GxEPD_BLACK);
+                                   GoogleSansCode_Medium44pt7b, GxEPD_BLACK);
 
     if (!isWifiConnected()) {
       display.drawBitmap(kNoWifiIconX, kNoWifiIconY, kNoWifiIconBitmap,
@@ -148,20 +193,20 @@ void drawFullClockFace(const struct tm &now, int alarmHour, int alarmMinute, boo
 }
 
 void updateTimePartial(const struct tm &now) {
-  strftime(hourBuf, sizeof(hourBuf), "%H", &now);
+  snprintf(hourBuf, sizeof(hourBuf), "%02d", displayHour(now.tm_hour));
   strftime(minuteBuf, sizeof(minuteBuf), "%M", &now);
 
   display.setPartialWindow(kClockTimeBoxX, kClockTimeBoxY, kClockTimeBoxW, kClockTimeBoxH);
   display.firstPage();
   do {
     display.fillScreen(GxEPD_WHITE);
-    drawBigTimeText();
+    drawBigTimeText(now.tm_hour);
   } while (display.nextPage());
 }
 
 void updateAlarmIconPartial(const struct tm &now, int alarmHour, int alarmMinute, bool alarmEnabled, bool bold,
                              bool showCountdown, bool underlineHour) {
-  snprintf(alarmBuf, sizeof(alarmBuf), "%02d:%02d", alarmHour, alarmMinute);
+  formatTime(alarmBuf, sizeof(alarmBuf), alarmHour, alarmMinute);
   // A disabled alarm has no meaningful "time until" it — gated here,
   // centrally, rather than trusting every call site to only pass
   // showCountdown=true when alarmEnabled is also true.
@@ -186,7 +231,7 @@ void updateAlarmIconPartial(const struct tm &now, int alarmHour, int alarmMinute
     display.drawBitmap(kBellIconX, kBellIconY,
                         alarmEnabled ? kBellIconBitmap : kBellDisabledIconBitmap,
                         kBellIconSize, kBellIconSize, GxEPD_BLACK);
-    drawWideText(display, startX, kAlarmTextBaselineY, alarmBuf, font, GxEPD_BLACK);
+    drawAlarmTime(alarmHour, bold);
     if (bold) {
       // Editing: underline whichever field (hour or minute) rotating
       // the encoder currently adjusts, so it's clear at a glance which
@@ -195,9 +240,9 @@ void updateAlarmIconPartial(const struct tm &now, int alarmHour, int alarmMinute
       // to get the minute field's start position exactly right
       // regardless of any inter-glyph spacing this font applies.
       char hourPart[3];
-      snprintf(hourPart, sizeof(hourPart), "%02d", alarmHour);
+      snprintf(hourPart, sizeof(hourPart), "%02d", displayHour(alarmHour));
       char hourAndColon[4];
-      snprintf(hourAndColon, sizeof(hourAndColon), "%02d:", alarmHour);
+      snprintf(hourAndColon, sizeof(hourAndColon), "%02d:", displayHour(alarmHour));
       int16_t hourWidth = measureWideText(hourPart, font);
       int16_t hourAndColonWidth = measureWideText(hourAndColon, font);
       int16_t underlineX = underlineHour ? startX : startX + hourAndColonWidth;
@@ -216,7 +261,7 @@ namespace {
 void drawWakeSleepIcons(int snoozeCount) {
   int count = snoozeCount < kWakeSleepIconMaxCount ? snoozeCount : kWakeSleepIconMaxCount;
   for (int i = 0; i < count; i++) {
-    display.drawBitmap(kWakeSleepIconX + i * kWakeSleepIconPitch, kWakeSleepIconY,
+    display.drawBitmap(kWakeSleepIconX + (get12HourTime() ? 40 : 0) + i * kWakeSleepIconPitch, kWakeSleepIconY,
                         kSleepIconBitmap, kWakeSleepIconSize, kWakeSleepIconSize, GxEPD_BLACK);
   }
 }
@@ -225,15 +270,70 @@ void drawWakeSleepIcons(int snoozeCount) {
 // first triggers) — it does not re-evaluate as the ticking clock
 // crosses a boundary mid-session.
 const char *wakeGreeting(int hour) {
-  if (hour >= 5 && hour < 12) return "Good morning!";
-  if (hour >= 12 && hour < 18) return "Good afternoon!";
-  if (hour >= 18) return "Good evening!";
-  return "Goodnight!";
+  if (hour >= 5 && hour < 12) return strings().greetings[0];
+  if (hour >= 12 && hour < 18) return strings().greetings[1];
+  if (hour >= 18) return strings().greetings[2];
+  return strings().greetings[3];
+}
+
+void drawWakeMessage(const char *message) {
+  constexpr int16_t kMessageMaxWidth = kScreenW - 2 * kWakeTextX;
+  String lines[2];
+  String word;
+  int line = 0;
+  bool truncated = false;
+  String text(message);
+  text.replace('\r', ' ');
+  text.replace('\n', ' ');
+
+  auto appendWord = [&](const String &nextWord) {
+    String candidate = lines[line].length() ? lines[line] + " " + nextWord : nextWord;
+    if (measureWideText(candidate.c_str(), GoogleSansFlex_Medium21pt7b) <= kMessageMaxWidth) {
+      lines[line] = candidate;
+      return true;
+    }
+    if (line != 0) return false;
+    line = 1;
+    for (size_t j = 0; j < nextWord.length(); j++) {
+      candidate = lines[line] + nextWord[j];
+      if (measureWideText(candidate.c_str(), GoogleSansFlex_Medium21pt7b) > kMessageMaxWidth) return false;
+      lines[line] = candidate;
+    }
+    return true;
+  };
+
+  for (size_t i = 0; i <= text.length(); i++) {
+    char c = i < text.length() ? text[i] : ' ';
+    if (c != ' ') {
+      word += c;
+      continue;
+    }
+    if (!word.length()) continue;
+    if (!appendWord(word)) {
+      truncated = true;
+      break;
+    }
+    word = "";
+  }
+
+  if (truncated && lines[1].length()) {
+    while (lines[1].length() && measureWideText((lines[1] + "...").c_str(), GoogleSansFlex_Medium21pt7b) >
+                                    kMessageMaxWidth) {
+      lines[1].remove(lines[1].length() - 1);
+    }
+    lines[1] += "...";
+  }
+  drawWideText(display, kWakeTextX, kWakeSubtitleBaselineY, lines[0].c_str(),
+               GoogleSansFlex_Medium21pt7b, GxEPD_BLACK);
+  if (lines[1].length()) {
+    drawWideText(display, kWakeTextX, kWakeSubtitleBaselineY + 36, lines[1].c_str(),
+                 GoogleSansFlex_Medium21pt7b, GxEPD_BLACK);
+  }
 }
 } // namespace
 
-void drawAlarmScreen(const struct tm &now, int snoozeCount) {
-  strftime(timeBuf, sizeof(timeBuf), "%H:%M", &now);
+void drawAlarmScreen(const struct tm &now, int snoozeCount, const char *message) {
+  formatTime(timeBuf, sizeof(timeBuf), now.tm_hour, now.tm_min);
 
   // The LED stand-in for sound is driven by main.cpp, not here.
 
@@ -242,30 +342,37 @@ void drawAlarmScreen(const struct tm &now, int snoozeCount) {
   do {
     display.fillScreen(GxEPD_WHITE);
 
-    drawWideText(display, kWakeTextX, kWakeTitleBaselineY, wakeGreeting(now.tm_hour),
-                 GoogleSansFlex_SemiBold33pt7b, GxEPD_BLACK);
-    drawWideText(display, kWakeTextX, kWakeSubtitleBaselineY, kWakeSubtitles[random(kWakeSubtitlesCount)],
-                 GoogleSansFlex_Medium21pt7b, GxEPD_BLACK);
-    drawWideText(display, kWakeTextX, kWakeTimeBaselineY, timeBuf,
-                 GoogleSansCode_Medium31pt7b, GxEPD_BLACK);
+    if (message && message[0]) {
+      drawWideText(display, kWakeTextX, kWakeTitleBaselineY, wakeGreeting(now.tm_hour),
+                   GoogleSansFlex_SemiBold33pt7b, GxEPD_BLACK);
+      drawWakeMessage(message);
+    } else {
+      drawWideText(display, kWakeTextX, kWakeTitleBaselineY, wakeGreeting(now.tm_hour),
+                   GoogleSansFlex_SemiBold33pt7b, GxEPD_BLACK);
+      drawWideText(display, kWakeTextX, kWakeSubtitleBaselineY,
+                   strings().wakeSubtitles[random(strings().wakeSubtitleCount)],
+                   GoogleSansFlex_Medium21pt7b, GxEPD_BLACK);
+    }
+    drawWakeTime(now.tm_hour);
     drawWakeSleepIcons(snoozeCount);
   } while (display.nextPage());
 }
 
 void updateWakeTimePartial(const struct tm &now) {
-  strftime(timeBuf, sizeof(timeBuf), "%H:%M", &now);
+  formatTime(timeBuf, sizeof(timeBuf), now.tm_hour, now.tm_min);
 
-  display.setPartialWindow(kWakeTimeBoxX, kWakeTimeBoxY, kWakeTimeBoxW, kWakeTimeBoxH);
+  display.setPartialWindow(kWakeTimeBoxX, kWakeTimeBoxY,
+                           get12HourTime() ? kWakeTimeBoxW : (kWakeSleepIconX & ~7), kWakeTimeBoxH);
   display.firstPage();
   do {
     display.fillScreen(GxEPD_WHITE);
-    drawWideText(display, kWakeTextX, kWakeTimeBaselineY, timeBuf,
-                 GoogleSansCode_Medium31pt7b, GxEPD_BLACK);
+    drawWakeTime(now.tm_hour);
   } while (display.nextPage());
 }
 
 void updateWakeSnoozeIconsPartial(int snoozeCount) {
-  display.setPartialWindow(kWakeSleepIconBoxX, kWakeSleepIconBoxY, kWakeSleepIconBoxW, kWakeSleepIconBoxH);
+  int16_t iconBoxX = kWakeSleepIconBoxX + (get12HourTime() ? 40 : 0);
+  display.setPartialWindow(iconBoxX, kWakeSleepIconBoxY, kScreenW - iconBoxX, kWakeSleepIconBoxH);
   display.firstPage();
   do {
     display.fillScreen(GxEPD_WHITE);
@@ -290,9 +397,9 @@ namespace {
 // this font) — see ClockLayout.h.
 constexpr int16_t kSettingsPillPaddingX = 10;
 
-// Only the current category's rows are ever visible (max 4, for
-// Alarm) — 10 items at the full row pitch would overflow the 272px
-// screen entirely. This box comfortably covers up to 4 rows + the
+// Only the current category's rows are ever visible (max 4) — more
+// items at the full row pitch would overflow the 272px screen. This
+// box comfortably covers up to 4 rows + the
 // editing pill's slight overhang, without needing to know exactly how
 // many rows the current category has.
 constexpr int16_t kSettingsRowsAreaY = 122;
@@ -310,7 +417,17 @@ int settingsCategoryRow(int index) {
   for (int i = 0; i < index; i++) {
     if (getSettingsItem(i).category == cat) row++;
   }
-  return row;
+  return (cat == SettingCategory::Light || cat == SettingCategory::System) ? row % 4 : row;
+}
+
+int settingsColumnOffset(int index) {
+  SettingCategory cat = getSettingsItem(index).category;
+  if (cat != SettingCategory::Light && cat != SettingCategory::System) return 0;
+  int position = 0;
+  for (int i = 0; i < index; ++i) {
+    if (getSettingsItem(i).category == cat) ++position;
+  }
+  return position >= 4 ? kScreenW / 2 : 0;
 }
 
 const WideFont &settingsTabFont(bool selected) {
@@ -323,13 +440,13 @@ void drawSettingsTabs() {
   bool soundSelected = current == SettingCategory::Sound;
   bool lightSelected = current == SettingCategory::Light;
   bool systemSelected = current == SettingCategory::System;
-  drawWideText(display, kSettingsTabAlarmX, kSettingsTabBaselineY, "Alarm", settingsTabFont(alarmSelected),
+  drawWideText(display, kSettingsTabAlarmX, kSettingsTabBaselineY, strings().tabAlarm, settingsTabFont(alarmSelected),
                GxEPD_BLACK);
-  drawWideText(display, kSettingsTabSoundX, kSettingsTabBaselineY, "Sound", settingsTabFont(soundSelected),
+  drawWideText(display, kSettingsTabSoundX, kSettingsTabBaselineY, strings().tabSound, settingsTabFont(soundSelected),
                GxEPD_BLACK);
-  drawWideText(display, kSettingsTabLightX, kSettingsTabBaselineY, "Light", settingsTabFont(lightSelected),
+  drawWideText(display, kSettingsTabLightX, kSettingsTabBaselineY, strings().tabLight, settingsTabFont(lightSelected),
                GxEPD_BLACK);
-  drawWideText(display, kSettingsTabSystemX, kSettingsTabBaselineY, "System", settingsTabFont(systemSelected),
+  drawWideText(display, kSettingsTabSystemX, kSettingsTabBaselineY, strings().tabSystem, settingsTabFont(systemSelected),
                GxEPD_BLACK);
 }
 
@@ -339,6 +456,7 @@ void drawSettingsRow(int index) {
   int16_t baseline = settingsRowBaseline(row);
   bool isSelected = (index == getSettingsSelectedIndex());
   bool editingThis = isSelected && isSettingsEditing();
+  int16_t columnOffset = settingsColumnOffset(index);
 
   // The selector icon only appears on the currently selected row — a
   // plain circle, filled while browsing, outline while editing (the
@@ -347,7 +465,7 @@ void drawSettingsRow(int index) {
   // on the row text's own vertical center, not a fixed row-relative
   // offset, so it stays centered regardless of the icon's size.
   if (isSelected) {
-    int16_t iconCx = kSettingsIconX + kSettingsIconRadius;
+    int16_t iconCx = kSettingsIconX + columnOffset + kSettingsIconRadius;
     int16_t iconCy = baseline + kSettingsTextCenterYOffsetFromBaseline;
     if (editingThis) {
       // display.drawCircle() is a 1px ring; draw two concentric ones
@@ -359,7 +477,9 @@ void drawSettingsRow(int index) {
     }
   }
 
-  drawWideText(display, kSettingsRowLabelX, baseline, item.label, GoogleSansFlex_Regular13pt7b, GxEPD_BLACK);
+  const char *rowLabel = getSettingsItemLabel(index);
+  if (item.type == SettingType::ColorChoice && index == 14 && getLanguage() == Lang::EN) rowLabel = "Frontlight";
+  drawWideText(display, kSettingsRowLabelX + columnOffset, baseline, rowLabel, GoogleSansFlex_Regular13pt7b, GxEPD_BLACK);
 
   char valueBuf[24];
   if (item.type == SettingType::Placeholder) {
@@ -369,14 +489,39 @@ void drawSettingsRow(int index) {
   } else if (item.type == SettingType::SoundChoice) {
     const char *label = editingThis ? getSoundChoiceLabel(getSettingsDraftValue()) : getSelectedSoundLabel();
     snprintf(valueBuf, sizeof(valueBuf), "%s", label);
+  } else if (item.type == SettingType::ColorChoice) {
+    int value = editingThis ? getSettingsDraftValue() : getSettingsCurrentValue(index);
+    snprintf(valueBuf, sizeof(valueBuf), "%s", getSettingsColorLabel(index, value));
+  } else if (item.type == SettingType::TimeZoneRegion || item.type == SettingType::TimeZoneCity) {
+    int value = editingThis ? getSettingsDraftValue() : getSettingsCurrentValue(index);
+    String label = getSettingsTimeZoneLabel(index, value);
+    const int16_t maxWidth = kSettingsRowValueRightX - kSettingsRowLabelX -
+        measureWideText(rowLabel, GoogleSansFlex_Regular13pt7b) - 25;
+    while (label.length() && measureWideText(label.c_str(), GoogleSansFlex_Regular13pt7b) > maxWidth) {
+      label.remove(label.length() - 1);
+    }
+    if (label != getSettingsTimeZoneLabel(index, value)) {
+      while (label.length() && measureWideText((label + "..").c_str(), GoogleSansFlex_Regular13pt7b) > maxWidth) {
+        label.remove(label.length() - 1);
+      }
+      label += "..";
+    }
+    snprintf(valueBuf, sizeof(valueBuf), "%s", label.c_str());
   } else {
     int value = editingThis ? getSettingsDraftValue() : getSettingsCurrentValue(index);
-    if (item.onOffStyle) {
-      snprintf(valueBuf, sizeof(valueBuf), "%s", value ? "On" : "Off");
+    if (item.timeFormatStyle) {
+      snprintf(valueBuf, sizeof(valueBuf), "%s", value ? "12h" : "24h");
+    } else if (item.onOffStyle) {
+      snprintf(valueBuf, sizeof(valueBuf), "%s", value ? strings().valOn : strings().valOff);
     } else if (item.autoManualStyle) {
-      snprintf(valueBuf, sizeof(valueBuf), "%s", value ? "Manual" : "Auto");
+      snprintf(valueBuf, sizeof(valueBuf), "%s", value ? strings().valManual : strings().valAuto);
+    } else if (item.ringModeStyle) {
+      snprintf(valueBuf, sizeof(valueBuf), "%s", value ? strings().valContinuous : strings().valAutoOff);
+    } else if (item.languageStyle) {
+      // The Language row shows each option in its own language.
+      snprintf(valueBuf, sizeof(valueBuf), "%s", value ? kStringsPt.langName : kStringsEn.langName);
     } else if (item.zeroIsOff && value == 0) {
-      snprintf(valueBuf, sizeof(valueBuf), "Off");
+      snprintf(valueBuf, sizeof(valueBuf), "%s", strings().valOff);
     } else if (item.showSign) {
       snprintf(valueBuf, sizeof(valueBuf), "UTC%+d", value);
     } else {
@@ -385,7 +530,7 @@ void drawSettingsRow(int index) {
   }
 
   int16_t valueWidth = measureWideText(valueBuf, GoogleSansFlex_Regular13pt7b);
-  int16_t valueX = kSettingsRowValueRightX - valueWidth;
+  int16_t valueX = kSettingsRowValueRightX + columnOffset - valueWidth;
 
   if (editingThis) {
     int16_t pillW = valueWidth + 2 * kSettingsPillPaddingX;
@@ -412,7 +557,7 @@ void drawSettingsRows() {
   SettingCategory current = getSettingsItem(getSettingsSelectedIndex()).category;
   int count = getSettingsItemCount();
   for (int i = 0; i < count; i++) {
-    if (getSettingsItem(i).category == current) drawSettingsRow(i);
+    if (isSettingsItemVisible(i) && getSettingsItem(i).category == current) drawSettingsRow(i);
   }
 }
 } // namespace
@@ -422,7 +567,7 @@ void drawSettingsScreen() {
   display.firstPage();
   do {
     display.fillScreen(GxEPD_WHITE);
-    drawWideText(display, kSettingsTitleX, kSettingsTitleBaselineY, "Settings", GoogleSansFlex_SemiBold25pt7b,
+    drawWideText(display, kSettingsTitleX, kSettingsTitleBaselineY, strings().settingsTitle, GoogleSansFlex_SemiBold25pt7b,
                  GxEPD_BLACK);
     drawSettingsTabs();
     drawSettingsRows();
@@ -468,8 +613,7 @@ void updateSettingsTwoRowsPartial(int indexA, int indexB) {
   display.firstPage();
   do {
     display.fillScreen(GxEPD_WHITE);
-    drawSettingsRow(indexA);
-    drawSettingsRow(indexB);
+    drawSettingsRows();
   } while (display.nextPage());
 }
 
@@ -487,7 +631,7 @@ void updateSettingsRowPartial(int index) {
   display.firstPage();
   do {
     display.fillScreen(GxEPD_WHITE);
-    drawSettingsRow(index);
+    drawSettingsRows();
   } while (display.nextPage());
 }
 
@@ -510,12 +654,14 @@ void updateSettingsRowLoadingPartial(int index) {
     int16_t valueWidth = measureWideText(valueBuf, GoogleSansFlex_Regular13pt7b);
     int16_t valueX = kSettingsRowValueRightX - valueWidth;
     int16_t loadingX = valueX + valueWidth + kSettingsPillPaddingX;
-    drawWideText(display, loadingX, baseline, "Loading...", GoogleSansFlex_Regular13pt7b, GxEPD_BLACK);
+    drawWideText(display, loadingX, baseline, strings().loading, GoogleSansFlex_Regular13pt7b, GxEPD_BLACK);
   } while (display.nextPage());
 }
 
 namespace {
-constexpr const char *kUploadTitleText = "Upload sound";
+// Title text now comes from Strings.h (i18n); accessor instead of the
+// old constexpr so the draw/measure sites below stay unchanged in shape.
+const char *uploadTitleText() { return strings().uploadTitle; }
 constexpr int16_t kUploadTitleBaselineY = 51; // matches kSettingsTitleBaselineY
 constexpr int16_t kUploadUrlBaselineY = 130;
 constexpr int16_t kUploadStatusBaselineY = 180;
@@ -532,7 +678,7 @@ void drawUploadStatusArea() {
     // through. Outline is the full track; the fill inside it reflects
     // getSoundUploadProgress() (0..1, estimated from the upload
     // request's Content-Length vs. bytes received so far).
-    int16_t barW = measureWideText(kUploadTitleText, GoogleSansFlex_SemiBold25pt7b);
+    int16_t barW = measureWideText(uploadTitleText(), GoogleSansFlex_SemiBold25pt7b);
     // Two nested drawRect() calls for a ~2px-thick outline — same
     // trick used for the settings menu's editing-circle icon, since
     // Adafruit_GFX/GxEPD2 has no built-in stroke-width option.
@@ -562,7 +708,7 @@ constexpr int16_t kQrRenderedSize = kQrModules * kQrModuleScale;
 constexpr int16_t kQrX = kScreenW - kQrMargin - kQrRenderedSize;
 constexpr int16_t kQrY = kQrMargin + (kQrAreaSize - kQrRenderedSize) / 2;
 
-constexpr const char *kExitHintText = "Press snooze to exit";
+const char *exitHintText() { return strings().exitHint; }
 // Bottom-aligned with the QR code's own bottom edge, left-aligned with
 // the rest of this screen's text (kUploadTextX) — explicit request.
 // The string has no descenders, so its baseline can sit right at the
@@ -604,12 +750,12 @@ void drawUploadScreen() {
   display.firstPage();
   do {
     display.fillScreen(GxEPD_WHITE);
-    drawWideText(display, kUploadTextX, kUploadTitleBaselineY, kUploadTitleText, GoogleSansFlex_SemiBold25pt7b,
+    drawWideText(display, kUploadTextX, kUploadTitleBaselineY, uploadTitleText(), GoogleSansFlex_SemiBold25pt7b,
                  GxEPD_BLACK);
     drawWideText(display, kUploadTextX, kUploadUrlBaselineY, getSoundUploadUrl().c_str(),
                  GoogleSansFlex_Regular13pt7b, GxEPD_BLACK);
     drawUploadStatusArea();
-    drawWideText(display, kUploadTextX, kUploadExitHintBaselineY, kExitHintText, GoogleSansFlex_Regular13pt7b,
+    drawWideText(display, kUploadTextX, kUploadExitHintBaselineY, exitHintText(), GoogleSansFlex_Regular13pt7b,
                  GxEPD_BLACK);
     drawUploadQrCode();
   } while (display.nextPage());
@@ -630,7 +776,7 @@ void updateUploadStatusPartial() {
 }
 
 namespace {
-constexpr const char *kWifiSetupTitleText = "Connect to wifi";
+const char *wifiSetupTitleText() { return strings().wifiSetupTitle; }
 
 // Same margin-derivation technique as kQrMargin above (title's own
 // visual top, not a fixed constant), re-solved for this string's own
@@ -682,7 +828,7 @@ void drawWifiSetupScreen() {
   display.firstPage();
   do {
     display.fillScreen(GxEPD_WHITE);
-    drawWideText(display, kWifiSetupTextX, kWifiSetupTitleBaselineY, kWifiSetupTitleText,
+    drawWideText(display, kWifiSetupTextX, kWifiSetupTitleBaselineY, wifiSetupTitleText(),
                  GoogleSansFlex_SemiBold25pt7b, GxEPD_BLACK);
     String ssidLine = String("SSID: ") + kWifiSetupApSsid;
     String passwordLine = String("Password: ") + kWifiSetupApPassword;
@@ -691,7 +837,19 @@ void drawWifiSetupScreen() {
     drawWideText(display, kWifiSetupTextX, kWifiSetupPasswordBaselineY, passwordLine.c_str(),
                  GoogleSansFlex_Regular13pt7b, GxEPD_BLACK);
     drawWifiSetupStatusArea();
-    drawWideText(display, kWifiSetupTextX, kWifiSetupExitHintBaselineY, kExitHintText, GoogleSansFlex_Regular13pt7b,
+    // First-setup step-by-step instructions (drawWifiSetupScreen() only —
+    // these never change while the screen is up). The exit hint below
+    // moved right (under the QR code) to leave room for them.
+    drawWideText(display, kWifiSetupTextX, kWifiSetupStep1BaselineY,
+                 strings().wifiStep1, GoogleSansFlex_Regular12pt7b, GxEPD_BLACK);
+    drawWideText(display, kWifiSetupTextX, kWifiSetupStep2BaselineY,
+                 strings().wifiStep2, GoogleSansFlex_Regular12pt7b, GxEPD_BLACK);
+    // Exit hint, right-aligned under the QR code (was left-aligned with
+    // the text column; moved so the step instructions above fit).
+    int16_t hintWidth = measureWideText(exitHintText(), GoogleSansFlex_Regular13pt7b);
+    int16_t hintX = kWifiSetupQrX + (kWifiSetupQrRenderedSize - hintWidth) / 2;
+    if (hintX < kWifiSetupTextX) hintX = kWifiSetupTextX; // degenerate-QR safety net
+    drawWideText(display, hintX, kWifiSetupExitHintBaselineY, exitHintText(), GoogleSansFlex_Regular13pt7b,
                  GxEPD_BLACK);
     drawWifiSetupQrCode();
   } while (display.nextPage());
@@ -709,3 +867,4 @@ void updateWifiSetupStatusPartial() {
     drawWifiSetupStatusArea();
   } while (display.nextPage());
 }
+

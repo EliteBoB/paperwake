@@ -41,7 +41,6 @@ constexpr int POWER_LED = 41;
 // from the free GPIO expansion header
 // (8, 3, 14, 9, 16, 15, 18, 17, 20, 19, 38, 21 — confirmed via
 // Elecrow's own example sketch, no overlap with the pins above).
-// GPIO3 avoided on purpose (a boot-strapping pin).
 constexpr int ENCODER_A = 9;
 constexpr int ENCODER_B = 16;
 constexpr int ENCODER_SW = 15;
@@ -55,11 +54,10 @@ constexpr int I2S_BCLK = 8;
 constexpr int I2S_LRC = 18;
 constexpr int I2S_DIN = 17;
 
-// 1x SK1612 (RGBW) LED strip, 17 pixels, single data line — swapped in
-// for an originally-planned WS2805 (RGBCCT) strip. Light.cpp splits it
-// into two segments: the first 11 pixels (closest to data-in) are the
+// 1x WS2812B (RGB) LED strip, 62 pixels, single data line. Light.cpp
+// splits it into two segments: the first 40 pixels (closest to data-in) are the
 // wake-up light (ramps up before the alarm, doubles as a manual night
-// light via EXIT long-press); the next 6 are the frontlight (lights
+// light via EXIT long-press); the next 22 are the frontlight (lights
 // the e-paper panel, EXIT short-press for 30s). Picked from the same
 // free expansion-header pins as the encoder/I2S amp above.
 constexpr int LED_STRIP_DATA = 14;
@@ -71,7 +69,12 @@ constexpr int LED_STRIP_DATA = 14;
 // button with its built-in counterpart before main.cpp ever sees a
 // press, so SNOOZE_BTN behaves exactly like BTN_EXIT (snooze while
 // ringing; frontlight/night-light short/long press in Mode::CLOCK) and
-// ALARM_TOGGLE_BTN exactly like BTN_MENU (toggle the alarm on/off).
+// ALARM_TOGGLE_BTN exactly like BTN_MENU (tap to enable, hold to disable).
 // Last 2 free pins from the same expansion header as the pins above.
 constexpr int SNOOZE_BTN = 20;
 constexpr int ALARM_TOGGLE_BTN = 19;
+
+// DS3231 RTC (optional, detected at boot). I2C: GPIO 21=SDA,
+// GPIO 38=SCL. Address 0x68.
+constexpr int RTC_SDA_PIN = 21;
+constexpr int RTC_SCL_PIN = 38;

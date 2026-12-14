@@ -213,4 +213,92 @@ const char *const kWakeSubtitles[] PROGMEM = {
   "The day is simply waiting, not watching.",
 };
 
+// Portuguese subtitles — same purpose as kWakeSubtitles above, chosen
+// from independently when the Language setting is PT (see Strings.h).
+// Written accent-free: the generated fonts only contain ASCII glyphs
+// (see the note in Strings.h). Not a line-by-line translation of the
+// EN list — the two arrays are picked from independently at random, so
+// they only need to feel right in their own language. The generator
+// (tools/gen_wake_subtitles.py) should be extended to produce these
+// from a per-language source file; until then this array is the
+// source of truth for PT.
+const char *const kWakeSubtitlesPt[] PROGMEM = {
+  "Um novo dia comeca agora.",
+  "Levanta-te com calma.",
+  "Um passo de cada vez.",
+  "O dia e teu.",
+  "Cafe primeiro, o resto depois.",
+  "Hoje e uma pagina em branco.",
+  "Tu consegues.",
+  "Hora de comecar.",
+  "Cada manha e um novo comeco.",
+  "Passos pequenos contam.",
+  "O mundo esta a espera.",
+  "Sai da cama, entra no dia.",
+  "Uma decisao de cada vez.",
+  "Comeca pequeno, comeca ja.",
+  "Levanta-te e brilha.",
+  "Respira. Depois anda.",
+  "O duro ja passou: acordar.",
+  "Um novo dia, uma nova chance.",
+  "O dia espera por ti.",
+  "Nada precisa ser perfeito.",
+  "Bebe agua. Depois cafe.",
+  "Um minuto de cada vez.",
+  "O dia comeca contigo.",
+  "Levanta-te devagar.",
+  "O teu dia, as tuas regras.",
+  "Segura firme, segue em frente.",
+  "Manhas dificeis passam.",
+  "So hoje: comeca.",
+  "O corpo acordou, o resto vem.",
+  "A luz acendeu-se, tu tambem.",
+  "Ninguem te avalia de manha.",
+  "Um dia de cada vez.",
+  "Comeca pelo mais facil.",
+  "Vais conseguir outra vez.",
+  "Abre os olhos, o resto segue.",
+  "O dia e teu para moldar.",
+  "Ainda e cedo para desistir.",
+  "Calma. Nao ha pressa.",
+  "Um pequeno passo basta.",
+  "O resto e detalhe.",
+  "O dia ainda nao decidiu nada.",
+  "Cafe, e o dia melhora.",
+  "Ja sobreviveste a manhas piores.",
+  "Vai com calma ate la.",
+  "Hoje pode ser bom.",
+  "O dia comeca quando te levantas.",
+  "A manha pede-te so um comeco.",
+  "Levanta-te uma vez, ganha o dia.",
+  "Respira fundo e segue.",
+  "O primeiro passo ja foi dado.",
+  "Conquista a manha.",
+  "Um novo conjunto de horas.",
+  "Tudo comeca num pequeno gesto.",
+  "Forte e quem levanta.",
+  "O dia esta aberto. Usa-o.",
+  "Sem pressa, sem parar.",
+  "O dia e curto. Comeca bem.",
+  "Manhas iniciam dias grandes.",
+  "Levanta-te. O dia agradece.",
+  "Um cafe afasta a duvida.",
+  "Nao ha pressa, ha comeco.",
+  "Levanta-te com intencao.",
+  "O teu dia, do teu jeito.",
+  "Passo curto, passo dado.",
+  "Amanheceu. Vamos.",
+  "O momento e agora.",
+  "Confia: tu consegues.",
+  "Comeca. O resto aparece.",
+  "Nao precisas de plano, so comeco.",
+  "Amanha tambem existira.",
+  "Bebe agua primeiro.",
+  "O tempo passa a favor de quem anda.",
+  "Hoje nao se repete.",
+  "Simples e comecar.",
+};
+
+constexpr int kWakeSubtitlesPtCount = sizeof(kWakeSubtitlesPt) / sizeof(kWakeSubtitlesPt[0]);
+
 constexpr int kWakeSubtitlesCount = sizeof(kWakeSubtitles) / sizeof(kWakeSubtitles[0]);

@@ -14,13 +14,12 @@
 // set of choices is read from the SD card's /sounds/ directory at
 // edit-time rather than being a fixed minValue..maxValue range — see
 // getSoundChoiceLabel()/getSelectedSoundFile() below.
-enum class SettingType { FunctionalInt, Placeholder, Action, SoundChoice };
+enum class SettingType { FunctionalInt, Placeholder, Action, SoundChoice, ColorChoice, TimeZoneRegion, TimeZoneCity };
 
-// The menu has 4 tabs (Alarm/Sound/Light/System — "Sound" added
-// 2026-08-01, no Figma node for it). kItems is ordered so all items of
-// one category sit together — that's what lets plain wraparound
-// (settingsSelectNext/Prev) double as "jump to the next/previous
-// category" at the ends of the list, with no separate category index.
+// kItems is ordered so all items of one category sit together — that's
+// what lets plain wraparound (settingsSelectNext/Prev) double as "jump
+// to the next/previous category" at the ends of the list, with no
+// separate category index.
 enum class SettingCategory { Alarm, Sound, Light, System };
 
 struct SettingItem {
@@ -33,12 +32,22 @@ struct SettingItem {
   bool onOffStyle;              // true shows "On"/"Off" instead of "1 "/"0 " (a 0-1 FunctionalInt)
   bool zeroIsOff;                // true shows "Off" instead of "0 %"/"0 min" specifically at value 0, "N %"/"N min" otherwise
   bool autoManualStyle;          // true shows "Auto"/"Manual" instead of "1 "/"0 " (a 0-1 FunctionalInt)
+  bool ringModeStyle;            // true shows "Continuous"/"Auto-off" instead of "1 "/"0 " (a 0-1 FunctionalInt)
+  bool languageStyle;            // true shows the language's own name ("English"/"Portugues") via Strings.h
+  bool timeFormatStyle;          // 0 = 24-hour, 1 = 12-hour
 };
+
+// The row label in the active language (Strings.h). item.label stays
+// the canonical EN string — it doubles as the stable identifier the
+// web portal and main.cpp's Action-item matching key off, so never
+// match on getSettingsItemLabel().
+const char *getSettingsItemLabel(int index);
 
 void initSettingsMenu();
 
 int getSettingsItemCount();
 const SettingItem &getSettingsItem(int index);
+bool isSettingsItemVisible(int index);
 
 int getSettingsSelectedIndex();
 void settingsSelectNext();
@@ -59,11 +68,31 @@ int getSnoozeMinutes();
 int getAutoOffMinutes();
 int getVolumePercent();
 int getUtcOffsetHours();
+bool get12HourTime();
+const char *getSettingsColorLabel(int index, int value);
+String getSettingsTimeZoneLabel(int index, int value);
+bool setUtcOffsetHours(int hours);
 
 // Seconds over which the alarm sound ramps from silence up to the set
 // volume when a ringing session starts (or resumes from snooze) — 0
 // means no fade-in, full volume immediately. See Sound.cpp.
 int getFadeInSeconds();
+
+// "Ring mode" (Settings, Alarm tab): true = the alarm keeps ringing
+// until manually dismissed (MENU) — snooze still works, and re-fires
+// continuously after each snooze. false = the pre-existing Auto-off
+// behavior (stops after the Auto-off setting's minutes of actual
+// ringing time). Persisted alongside the other settings.
+bool getRingContinuous();
+
+// Web-portal access to the exact values the physical menu edits, keyed
+// by item index (see getSettingsItem()). getSettingValue() returns 0
+// for non-FunctionalInt items. setSettingValue() clamps to the item's
+// [min,max] range, persists immediately, and returns false for
+// anything that isn't a FunctionalInt (Action/SoundChoice/Placeholder
+// rows are managed elsewhere or not at all).
+int getSettingValue(int index);
+bool setSettingValue(int index, int value);
 
 // Wake-up light (Light.cpp): max brightness (0-100%, in 10% steps) of
 // the automatic before-alarm ramp, and how many minutes before the
@@ -82,18 +111,20 @@ int getNightlightIntensityPercent();
 
 // Manual frontlight (Light.cpp, EXIT short-press trigger): brightness
 // (10-100%, in 10% steps — no 0%/"Off", anything dimmer than 10% isn't
-// actually visible) of its calibrated warm-white+red color, where 100%
-// is defined so that 10% (its minimum) reproduces the original
-// hand-calibrated values exactly (white=20, red=17 of 255) — see
-// Light.cpp's kFrontlightMaxWhite/kFrontlightMaxRed.
+// actually visible) of its calibrated warm RGB color. See the channel
+// values in Light.cpp.
 int getFrontlightIntensityPercent();
 
-// "Frontlight mode" (Settings, System tab): false = Auto (the
+// "Frontlight mode" (Settings, Light tab): false = Auto (the
 // EXIT-short-press on-timer behavior above), true = Manual (Light.cpp's
 // triggerFrontlight() switches the frontlight fully on with no timer,
 // staying lit until the next alarm is dismissed — see
 // endFrontlightManualHold()).
 bool getFrontlightManualMode();
+
+// "RTC" (Settings, System tab): true = the user has a DS3231 module
+// connected, so time is available immediately at boot without WiFi.
+bool getRtcEnabled();
 
 // True while the Settings menu is actively editing the given item
 // specifically (not just selected, not any other item) — lets
@@ -112,6 +143,12 @@ int getFrontlightIntensityPreviewPercent();
 // generated-tone fallback ("Tone"), otherwise a filename under
 // /sounds/ on the SD card — used by Sound.cpp to build the play path.
 String getSelectedSoundFile();
+
+// Refreshes the current available sound list (Tone, built-ins, and
+// files on the SD card) for the web admin's selectors.
+void refreshSoundChoices();
+int getSoundChoiceCount();
+String getSoundChoiceFile(int index);
 
 // Sets and persists the selection directly (bypassing the normal
 // begin/adjust/commit edit-draft flow) — used by SoundUpload.cpp so

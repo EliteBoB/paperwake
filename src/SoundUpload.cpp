@@ -2,27 +2,69 @@
 
 #include <SD.h>
 #include <WebServer.h>
-#include <WiFi.h>
 
+#include "AlarmSettings.h"
 #include "EpaperDisplay.h"
 #include "SdCard.h"
+#include "UiStrings.h"
 #include "SettingsMenu.h"
-#include "WebPortalStyle.h"
+#include "Sound.h"
+#include "WebAdmin.h"
 
 namespace {
 
 constexpr const char *kSoundsDir = "/sounds";
 
-WebServer server(80);
+bool isBuiltinSoundName(const String &name) {
+  return name == "Birds" || name == "Brook" || name == "Ocean" || name == "Rain";
+}
+
+bool isBuiltinAsset(const String &name) {
+  return name.startsWith("_builtin_") && name.endsWith(".pcm");
+}
+
+String escapeHtml(const String &value) {
+  String escaped;
+  escaped.reserve(value.length());
+  for (size_t i = 0; i < value.length(); i++) {
+    switch (value[i]) {
+      case '&': escaped += F("&amp;"); break;
+      case '<': escaped += F("&lt;"); break;
+      case '>': escaped += F("&gt;"); break;
+      case '"': escaped += F("&quot;"); break;
+      case '\'': escaped += F("&#39;"); break;
+      default: escaped += value[i]; break;
+    }
+  }
+  return escaped;
+}
+
+WebServer *routeServer = nullptr;
 File uploadFile;
-String statusLine = "Waiting for a file...";
+String statusLine = strings().uploadWaiting;
 bool uploadInProgress = false;
 bool handlersRegistered = false;
+bool uploadScreenActive = false;
+bool uploadRejected = false;
+bool uploadFailed = false;
+int uploadRejectedStatus = 409;
+String uploadRejectedMessage;
 unsigned long uploadStartMs = 0;
 unsigned long sdWriteTotalMs = 0; // cumulative time spent inside File::write() this upload
 String uploadTargetPath; // "/sounds/<name>", decided at UPLOAD_FILE_START
 size_t uploadExpectedBytes = 0; // from the request's Content-Length header; 0 = unknown
 float uploadProgress = 0.0f; // 0..1, see getSoundUploadProgress()
+
+void updateUploadScreenStatus() {
+  if (uploadScreenActive) updateUploadStatusPartial();
+}
+
+bool ensureSoundsDirectory() {
+  sdLock();
+  bool ready = SD.exists(kSoundsDir) || SD.mkdir(kSoundsDir);
+  sdUnlock();
+  return ready;
+}
 
 // Keeps filenames filesystem- and display-safe: only alnum/./-/_,
 // anything else becomes '_', capped at a reasonable length (the
@@ -85,92 +127,131 @@ void appendSoundListHtml(String &html) {
   String currentSelection = getSelectedSoundFile();
   String hiddenForms;
 
-  html += "<form method='POST' action='/select'><ul>";
-  html += "<li><span><input type='radio' name='file' value=''";
-  if (currentSelection.length() == 0) html += " checked";
-  html += "> Tone</span></li>";
-
-  sdLock(); // see SdCard.h — shared with Sound.cpp's background preload
-  File dir = SD.open(kSoundsDir);
+  refreshSoundChoices();
+  html += "<form method='POST' action='/sounds/select'><ul>";
   int idx = 0;
-  if (dir) {
-    File entry = dir.openNextFile();
-    while (entry) {
-      if (!entry.isDirectory()) {
-        String name = entry.name(); // just the filename, SD.open(kSoundsDir) yields relative entries
-        String i = String(idx);
-        html += "<li><span><input type='radio' name='file' value='" + name + "'";
-        if (name == currentSelection) html += " checked";
-        html += "> " + name + "</span><span>" +
-                "<button type='button' onclick=\"var n=prompt('New name:','" + name +
-                "'); if(n){document.getElementById('rn_" + i + "').value=n;"
-                "document.getElementById('rf_" + i + "').submit();}\">Rename</button>"
-                " <button type='button' onclick=\"document.getElementById('del_" + i +
-                "').submit()\">Delete</button></span></li>";
-        hiddenForms += "<form id='rf_" + i +
-                        "' style='display:none' method='POST' action='/rename'>"
-                        "<input type='hidden' name='oldName' value='" +
-                        name + "'><input type='hidden' name='newName' id='rn_" + i + "'></form>";
-        hiddenForms += "<form id='del_" + i +
-                        "' style='display:none' method='POST' action='/delete'>"
-                        "<input type='hidden' name='file' value='" +
-                        name + "'></form>";
-        idx++;
-      }
-      entry = dir.openNextFile();
+  for (int choice = 0; choice < getSoundChoiceCount(); choice++) {
+    String name = getSoundChoiceFile(choice);
+    String label = name.length() ? name : String("Tone");
+    String id = String(idx++);
+    String safeName = escapeHtml(name);
+    String safeLabel = escapeHtml(label);
+    html += "<li><span><label class='inline'><input type='radio' name='file' value='" + safeName + "'";
+    if (name == currentSelection) html += " checked";
+    html += "> " + safeLabel + "</label></span>";
+    bool builtin = isBuiltinSoundName(name);
+    if (name.length() && !builtin) {
+      html += "<span class='actions'><button class='secondary' type='button' data-name='" + safeName +
+              "' onclick=\"var n=prompt('New name:',this.dataset.name);"
+              "if(n){document.getElementById('rn_" + id + "').value=n;"
+              "document.getElementById('rf_" + id + "').submit();}\">Rename</button>"
+              "<button class='danger' type='button' onclick=\"if(confirm('Delete this sound?'))"
+              "document.getElementById('del_" + id + "').submit()\">Delete</button></span>";
+      hiddenForms += "<form id='rf_" + id +
+                     "' style='display:none' method='POST' action='/sounds/rename'>"
+                     "<input type='hidden' name='oldName' value='" +
+                     safeName + "'><input type='hidden' name='newName' id='rn_" + id + "'></form>";
+      hiddenForms += "<form id='del_" + id +
+                     "' style='display:none' method='POST' action='/sounds/delete'>"
+                     "<input type='hidden' name='file' value='" +
+                     safeName + "'></form>";
     }
-    dir.close();
   }
-  sdUnlock();
-  html += "</ul><input type='submit' value='Set as alarm sound'></form>";
+  html += "</ul><button type='submit'>Set as alarm sound</button></form>";
   html += hiddenForms;
 }
 
 void handleRoot() {
-  String html = String("<html><head>") + kWebPortalHead + "</head><body><h3>PaperWake - Upload sound</h3>";
+  if (webAdminIsBusy()) {
+    routeServer->send(409, "text/html",
+                      webAdminPage("PaperWake sounds",
+                                   "<section class='card'><h2 class='warn'>Clock is busy</h2>"
+                                   "<p>Sound management is unavailable during an active alert.</p>"
+                                   "<a href='/'>Back to home</a></section>"));
+    return;
+  }
+  String html = "<section class='card'><h1>Sounds</h1><p>Manage the sound used for scheduled alarms, or upload audio to the SD card.</p>";
+  html += "<h2>Alarm sound</h2>";
   appendSoundListHtml(html);
   html +=
-      "<form method='POST' action='/upload' enctype='multipart/form-data'>"
-      "<input type='file' name='file' accept='.wav,.mp3' "
+      "</section><section class='card'><h2>Upload audio</h2>"
+      "<p>Choose a WAV or MP3 file. Existing files are kept; duplicate names are saved with a number.</p>"
+      "<form method='POST' action='/sounds/upload' enctype='multipart/form-data'>"
+      "<label for='sound-file'>Audio file</label><input id='sound-file' type='file' name='file' accept='.wav,.mp3,audio/wav,audio/mpeg' "
       "onchange=\"document.getElementById('uploadBtn').disabled = !this.files.length\">"
-      // Server already rejects an empty/no-file submission (see
-      // UPLOAD_FILE_START in handleFileUpload()) — this is the
-      // client-side half, so the button simply can't be clicked in
-      // the first place until a file is actually chosen.
-      "<input type='submit' id='uploadBtn' value='Upload' disabled>"
-      "</form></body></html>";
-  server.send(200, "text/html", html);
+      "<button type='submit' id='uploadBtn' disabled>Upload audio</button>"
+      "</form></section>";
+  routeServer->send(200, "text/html", webAdminPage("PaperWake sounds", html));
 }
 
-void handleUploadDone() { server.send(200, "text/plain", "Upload complete"); }
+void handleUploadDone() {
+  if (uploadRejected) {
+    uploadRejected = false;
+    routeServer->send(uploadRejectedStatus, "text/html",
+                      webAdminPage("PaperWake sounds", String("<section class='card'><h2 class='warn'>Upload failed</h2><p>") +
+                                                            escapeHtml(uploadRejectedMessage) +
+                                                            "</p><a href='/sounds'>Back to sounds</a></section>"));
+    return;
+  }
+  routeServer->send(200, "text/html",
+                    webAdminPage("PaperWake sounds",
+                                 "<section class='card'><h2>Upload complete</h2>"
+                                 "<p>Your audio is stored on the SD card.</p><a href='/sounds'>Back to sounds</a></section>"));
+}
 
 void handleFileUpload() {
-  HTTPUpload &upload = server.upload();
+  HTTPUpload &upload = routeServer->upload();
   if (upload.status == UPLOAD_FILE_START) {
+    if (webAdminIsBusy()) {
+      uploadRejected = true;
+      uploadRejectedStatus = 409;
+      uploadRejectedMessage = "Wait until the current alert is silenced before changing sounds.";
+      uploadTargetPath = "";
+      return;
+    }
+    uploadRejected = false;
+    uploadFailed = false;
+    uploadRejectedMessage = "";
+    if (!ensureSoundsDirectory()) {
+      uploadRejected = true;
+      uploadRejectedStatus = 503;
+      uploadRejectedMessage = "The SD card is unavailable or could not create the sounds directory.";
+      uploadTargetPath = "";
+      return;
+    }
     if (upload.filename.length() == 0) {
       // Form submitted with no file actually chosen — previously this
       // still created a file (sanitizeFilename("") falls back to
       // "sound.wav"), a 0-byte placeholder with a misleading name.
       // Skip it entirely instead.
       uploadTargetPath = "";
-      statusLine = "No file selected";
-      updateUploadStatusPartial();
+      uploadRejected = true;
+      uploadRejectedStatus = 400;
+      uploadRejectedMessage = "Choose an audio file before uploading.";
+      statusLine = strings().uploadNoFile;
+      updateUploadScreenStatus();
       return;
     }
     uploadTargetPath = uniqueTargetPath(sanitizeFilename(upload.filename));
     sdLock(); // see SdCard.h — shared with Sound.cpp's background preload
     uploadFile = SD.open(uploadTargetPath, FILE_WRITE);
     sdUnlock();
-    statusLine = "Uploading";
+    if (!uploadFile) {
+      uploadRejected = true;
+      uploadRejectedStatus = 503;
+      uploadRejectedMessage = "Could not create the audio file on the SD card.";
+      uploadTargetPath = "";
+      return;
+    }
+    statusLine = strings().uploadUploading;
     uploadInProgress = true;
     uploadStartMs = millis();
     sdWriteTotalMs = 0;
     // Content-Length is the whole multipart request body (a little
     // larger than the file itself, due to the multipart boundaries/
     // headers around it) — close enough for a progress estimate.
-    // Requires collectHeaders() to have been called once, in
-    // beginSoundUpload() below, or header() always returns "".
-    String contentLength = server.header("Content-Length");
+    // Requires registerSoundUploadRoutes() to collect this header once.
+    String contentLength = routeServer->header("Content-Length");
     uploadExpectedBytes = contentLength.length() ? (size_t)contentLength.toInt() : 0;
     uploadProgress = 0.0f;
     // WebServer::handleClient() processes an entire upload inside one
@@ -179,15 +260,20 @@ void handleFileUpload() {
     // finishes, so it can never observe this status on its own. Drawn
     // directly from here instead, the only place with control while a
     // transfer is actually in progress.
-    updateUploadStatusPartial();
+    updateUploadScreenStatus();
   } else if (upload.status == UPLOAD_FILE_WRITE) {
     if (uploadTargetPath.length() == 0) return; // no file was selected — see UPLOAD_FILE_START above
+    if (uploadFailed) return;
     if (uploadFile) {
       sdLock(); // see SdCard.h — shared with Sound.cpp's background preload
       unsigned long writeStart = millis();
-      uploadFile.write(upload.buf, upload.currentSize);
+      size_t bytesWritten = uploadFile.write(upload.buf, upload.currentSize);
       sdWriteTotalMs += millis() - writeStart;
       sdUnlock();
+      if (bytesWritten != upload.currentSize) {
+        uploadFailed = true;
+        uploadRejectedMessage = "The SD card could not write the complete audio file.";
+      }
     }
     // Logged here (not just once at the end) specifically to answer
     // "is this progressing at all, or truly stuck?" — a fully silent
@@ -208,18 +294,28 @@ void handleFileUpload() {
       // Throttled to ~1/sec, same as the log above — a partial e-paper
       // refresh takes real time itself, so redrawing on every chunk
       // would slow the transfer down rather than just reflect it.
-      updateUploadStatusPartial();
+      updateUploadScreenStatus();
     }
   } else if (upload.status == UPLOAD_FILE_END) {
     if (uploadTargetPath.length() == 0) return; // no file was selected — see UPLOAD_FILE_START above
     if (uploadFile) {
       sdLock(); // see SdCard.h — shared with Sound.cpp's background preload
       uploadFile.close();
+      if (uploadFailed && SD.exists(uploadTargetPath)) SD.remove(uploadTargetPath);
       sdUnlock();
     }
-    statusLine = "Upload complete";
+    if (uploadFailed) {
+      uploadRejected = true;
+      uploadRejectedStatus = 500;
+      statusLine = strings().uploadFailed;
+      uploadInProgress = false;
+      updateUploadScreenStatus();
+      return;
+    }
+    statusLine = strings().uploadComplete;
     uploadInProgress = false;
-    updateUploadStatusPartial(); // see the UPLOAD_FILE_START branch above for why this can't wait for loop()
+    invalidatePreloadedSound();
+    updateUploadScreenStatus();
     unsigned long totalMs = millis() - uploadStartMs;
     Serial.printf("[SoundUpload] Saved %s, %u bytes in %lums (SD write time: %lums, %.1f KB/s overall)\n",
                   uploadTargetPath.c_str(), (unsigned)upload.totalSize, totalMs, sdWriteTotalMs,
@@ -232,47 +328,78 @@ void handleFileUpload() {
     // sit in the /sounds/ list as if it were a real, selectable sound.
     if (SD.exists(uploadTargetPath)) SD.remove(uploadTargetPath);
     sdUnlock();
-    statusLine = "Upload failed, try again";
+    statusLine = strings().uploadFailed;
     uploadInProgress = false;
+    uploadRejected = true;
+    uploadRejectedStatus = 400;
+    uploadRejectedMessage = "The upload was interrupted.";
     Serial.printf("[SoundUpload] Upload aborted, removed partial %s\n", uploadTargetPath.c_str());
-    updateUploadStatusPartial();
+    updateUploadScreenStatus();
   }
 }
 
 void handleDelete() {
-  if (server.hasArg("file")) {
-    String path = String(kSoundsDir) + "/" + server.arg("file");
-    sdLock(); // see SdCard.h — shared with Sound.cpp's background preload
-    bool existed = SD.exists(path);
-    if (existed) SD.remove(path);
-    sdUnlock();
+  if (webAdminIsBusy()) {
+    routeServer->send(409, "text/html",
+                      webAdminPage("PaperWake sounds",
+                                   "<section class='card'><h2 class='warn'>Clock is busy</h2>"
+                                   "<p>Wait until the current alert is silenced before changing sounds.</p>"
+                                   "<a href='/sounds'>Back to sounds</a></section>"));
+    return;
+  }
+  if (routeServer->hasArg("file")) {
+    String filename = sanitizeFilename(routeServer->arg("file"));
+    String path = String(kSoundsDir) + "/" + filename;
+    bool existed = false;
+    if (!isBuiltinAsset(filename)) {
+      sdLock(); // see SdCard.h — shared with Sound.cpp's background preload
+      existed = SD.exists(path);
+      if (existed) SD.remove(path);
+      sdUnlock();
+    }
     if (existed) {
-      statusLine = "Deleted " + server.arg("file");
+      if (getSelectedSoundFile() == filename) setSelectedSoundFile("");
+      for (int i = 0; i < getAlarmCount(); i++) {
+        if (hasAlarmSound(i) && getAlarmSound(i) == filename) clearAlarmSound(i);
+      }
+      statusLine = String(strings().uploadDeletedPrefix) + filename;
       Serial.printf("[SoundUpload] Deleted %s\n", path.c_str());
+      invalidatePreloadedSound();
     }
   }
-  server.sendHeader("Location", "/");
-  server.send(303); // redirect back to the (now refreshed) file list
+  routeServer->sendHeader("Location", "/sounds");
+  routeServer->send(303);
 }
 
 void handleRename() {
-  if (server.hasArg("oldName") && server.hasArg("newName") && server.arg("newName").length() > 0) {
-    String oldName = server.arg("oldName");
+  if (webAdminIsBusy()) {
+    routeServer->send(409, "text/html",
+                      webAdminPage("PaperWake sounds",
+                                   "<section class='card'><h2 class='warn'>Clock is busy</h2>"
+                                   "<p>Wait until the current alert is silenced before changing sounds.</p>"
+                                   "<a href='/sounds'>Back to sounds</a></section>"));
+    return;
+  }
+  if (routeServer->hasArg("oldName") && routeServer->hasArg("newName") && routeServer->arg("newName").length() > 0) {
+    String oldName = sanitizeFilename(routeServer->arg("oldName"));
     String oldPath = String(kSoundsDir) + "/" + oldName;
-    String sanitizedNew = sanitizeFilename(server.arg("newName"));
+    String sanitizedNew = sanitizeFilename(routeServer->arg("newName"));
     // The user isn't expected to type an extension — keep the
     // original one unless they typed a name that already has one.
     if (sanitizedNew.indexOf('.') < 0) {
       int oldDot = oldName.lastIndexOf('.');
       if (oldDot >= 0) sanitizedNew += oldName.substring(oldDot);
     }
-    sdLock(); // see SdCard.h — shared with Sound.cpp's background preload; uniqueTargetPath() below re-locks (recursive) safely
-    bool oldExists = SD.exists(oldPath);
-    sdUnlock();
+    bool oldExists = false;
+    if (!isBuiltinAsset(oldName)) {
+      sdLock(); // see SdCard.h — shared with Sound.cpp's background preload; uniqueTargetPath() below re-locks (recursive) safely
+      oldExists = SD.exists(oldPath);
+      sdUnlock();
+    }
     if (!oldExists) {
-      statusLine = "File not found";
+      statusLine = strings().uploadNotFound; 
     } else if (sanitizedNew == oldName) {
-      statusLine = "Name unchanged";
+      statusLine = strings().uploadNameUnchanged;
     } else {
       // uniqueTargetPath() avoids colliding with a *different*
       // existing file, same as a fresh upload would — not relevant
@@ -283,7 +410,7 @@ void handleRename() {
       sdUnlock();
       if (renamed) {
         String newName = newPath.substring(strlen(kSoundsDir) + 1);
-        statusLine = "Renamed to " + newName;
+        statusLine = String(strings().uploadRenamedToPrefix) + newName;
         Serial.printf("[SoundUpload] Renamed %s -> %s\n", oldPath.c_str(), newPath.c_str());
         // Keep the active-alarm-sound selection pointed at the same
         // file if it was the one just renamed — selection is stored
@@ -293,57 +420,80 @@ void handleRename() {
         if (getSelectedSoundFile() == oldName) {
           setSelectedSoundFile(newName);
         }
+        for (int i = 0; i < getAlarmCount(); i++) {
+          if (hasAlarmSound(i) && getAlarmSound(i) == oldName) setAlarmSound(i, newName);
+        }
+        invalidatePreloadedSound();
       } else {
-        statusLine = "Rename failed";
+        statusLine = strings().uploadRenameFailed;
         Serial.printf("[SoundUpload] Rename failed: %s -> %s\n", oldPath.c_str(), newPath.c_str());
       }
     }
   }
-  server.sendHeader("Location", "/");
-  server.send(303);
+  routeServer->sendHeader("Location", "/sounds");
+  routeServer->send(303);
 }
 
 void handleSelect() {
-  if (server.hasArg("file")) {
-    String file = server.arg("file");
-    setSelectedSoundFile(file);
-    statusLine = file.length() ? ("Selected " + file) : "Selected Tone";
-    Serial.printf("[SoundUpload] Selected sound: %s\n", file.length() ? file.c_str() : "(Tone)");
+  if (webAdminIsBusy()) {
+    routeServer->send(409, "text/html",
+                      webAdminPage("PaperWake sounds",
+                                   "<section class='card'><h2 class='warn'>Clock is busy</h2>"
+                                   "<p>Wait until the current alert is silenced before changing sounds.</p>"
+                                   "<a href='/sounds'>Back to sounds</a></section>"));
+    return;
   }
-  server.sendHeader("Location", "/");
-  server.send(303);
+  if (routeServer->hasArg("file")) {
+    String file = routeServer->arg("file");
+    refreshSoundChoices();
+    bool valid = false;
+    for (int i = 0; i < getSoundChoiceCount(); i++) {
+      if (getSoundChoiceFile(i) == file) valid = true;
+    }
+    if (valid) {
+      setSelectedSoundFile(file);
+      invalidatePreloadedSound();
+      statusLine = file.length() ? (String(strings().uploadSelectedPrefix) + file) : String(strings().uploadSelectedTone);
+      Serial.printf("[SoundUpload] Selected sound: %s\n", file.length() ? file.c_str() : "(Tone)");
+    }
+  }
+  routeServer->sendHeader("Location", "/sounds");
+  routeServer->send(303);
 }
 
 } // namespace
 
-void beginSoundUpload() {
-  statusLine = "Waiting for a file...";
-  uploadInProgress = false;
-  uploadProgress = 0.0f;
-  sdLock(); // see SdCard.h — shared with Sound.cpp's background preload
-  if (!SD.exists(kSoundsDir)) SD.mkdir(kSoundsDir);
-  sdUnlock();
-  if (!handlersRegistered) {
-    server.on("/", HTTP_GET, handleRoot);
-    server.on("/upload", HTTP_POST, handleUploadDone, handleFileUpload);
-    server.on("/delete", HTTP_POST, handleDelete);
-    server.on("/rename", HTTP_POST, handleRename);
-    server.on("/select", HTTP_POST, handleSelect);
-    // Needed for server.header("Content-Length") in handleFileUpload()
-    // — WebServer only exposes headers named here, not arbitrary ones.
-    static const char *kHeadersToCollect[] = {"Content-Length"};
-    server.collectHeaders(kHeadersToCollect, 1);
-    handlersRegistered = true;
-  }
-  server.begin();
-  Serial.printf("[SoundUpload] Server started at http://%s\n", WiFi.localIP().toString().c_str());
+void registerSoundUploadRoutes(WebServer &server) {
+  if (handlersRegistered) return;
+  routeServer = &server;
+  server.on("/sounds", HTTP_GET, handleRoot);
+  server.on("/sounds/upload", HTTP_POST, handleUploadDone, handleFileUpload);
+  server.on("/sounds/delete", HTTP_POST, handleDelete);
+  server.on("/sounds/rename", HTTP_POST, handleRename);
+  server.on("/sounds/select", HTTP_POST, handleSelect);
+  static const char *kHeadersToCollect[] = {"Content-Length"};
+  server.collectHeaders(kHeadersToCollect, 1);
+  handlersRegistered = true;
 }
 
-void handleSoundUpload() { server.handleClient(); }
+void beginSoundUpload() {
+  statusLine = "Waiting for a file...";
+  uploadScreenActive = true;
+  uploadInProgress = false;
+  uploadProgress = 0.0f;
+  if (!ensureSoundsDirectory()) {
+    statusLine = "SD card unavailable";
+    Serial.println("[SoundUpload] Could not create /sounds on the SD card");
+  }
+}
 
-void endSoundUpload() { server.stop(); }
+void endSoundUpload() { uploadScreenActive = false; }
 
-String getSoundUploadUrl() { return "http://" + WiFi.localIP().toString(); }
+String getSoundUploadUrl() {
+  String base = getWebAdminUrl();
+  if (!base.length()) base = "http://paperwake.local/";
+  return base + "sounds";
+}
 
 String getSoundUploadStatusLine() { return statusLine; }
 

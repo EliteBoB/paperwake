@@ -8,6 +8,9 @@ void initControls();
 // polled.
 bool rotateConfPressed();
 bool menuButtonPressed();
+// Long fires while held; short fires on release only if no long press occurred.
+bool menuButtonLongPressed();
+bool menuButtonShortReleased();
 bool exitButtonPressed();
 
 // Net number of UP/DOWN steps accumulated since the last call (0 if

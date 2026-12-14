@@ -2,8 +2,13 @@
 
 #include <Preferences.h>
 #include <WiFi.h>
+#include <atomic>
+#include <esp_sntp.h>
+#include <sys/time.h>
 #include "SettingsMenu.h"
+#include "TimeZone.h"
 #include "secrets.h"
+#include "Rtc.h"
 
 namespace {
 
@@ -25,6 +30,11 @@ constexpr unsigned long kWifiRetryTimeoutMs = 5000;
 constexpr unsigned long kWifiRetryIntervalMs = 60UL * 1000UL;
 
 bool timeSynced = false;
+bool clockValid = false;
+int rtcOffsetSeconds = 0;
+bool rtcBaseValid = false;
+std::atomic<bool> ntpUpdatePending{false};
+bool syncStarted = false;
 unsigned long lastResyncMillis = 0;
 // Underflows on purpose so the very first retry after boot isn't
 // delayed by kWifiRetryIntervalMs.
@@ -32,6 +42,20 @@ unsigned long lastWifiRetryMillis = 0 - kWifiRetryIntervalMs;
 // Only used to log the disconnect/reconnect edges once, instead of
 // spamming every retry attempt.
 bool wasConnected = true;
+
+void onNtpSync(struct timeval *) {
+  ntpUpdatePending.store(true);
+}
+
+void processNtpUpdate() {
+  if (!ntpUpdatePending.exchange(false)) return;
+  timeSynced = true;
+  clockValid = true;
+  if (rtcBaseValid && isRtcPresent() && !writeRtcEpoch(rtcOffsetSeconds, time(nullptr))) {
+    Serial.println("[RTC] Failed to save synchronized time");
+  }
+  Serial.println("[TimeSync] Time synced");
+}
 
 bool connectWifi(unsigned long timeoutMs) {
   if (WiFi.status() == WL_CONNECTED) return true;
@@ -63,31 +87,53 @@ bool connectWifi(unsigned long timeoutMs) {
 } // namespace
 
 void syncTime() {
-  // A fixed offset, manually set by the user in the settings menu —
-  // no automatic DST. The user shifts it by 1 when summer/winter time
-  // changes, rather than relying on a hardcoded region's DST rule.
-  // Public (not file-private) so main.cpp can re-apply it immediately
-  // after the setting changes, instead of waiting for the next hourly
-  // resync.
-  configTime(getUtcOffsetHours() * 3600, 0, kNtpServer);
-
-  struct tm t;
-  timeSynced = getLocalTime(&t, kWifiConnectTimeoutMs);
+  sntp_set_time_sync_notification_cb(onNtpSync);
+  configTime(0, 0, kNtpServer);
+  syncStarted = true;
   lastResyncMillis = millis();
+  if (!clockValid) {
+    unsigned long start = millis();
+    while (!ntpUpdatePending.load() && millis() - start < kWifiConnectTimeoutMs) delay(50);
+    processNtpUpdate();
+    if (!timeSynced) Serial.println("[TimeSync] Time sync pending");
+  }
 }
 
 void beginWifiAndTime() {
   prefs.begin("paperwake", false);
+  if (setenv("TZ", "UTC0", 1) != 0) {
+    Serial.println("[TimeSync] Failed to configure UTC");
+    return;
+  }
+  tzset();
+  // Keep the RTC on its original fixed-offset timebase. This permits
+  // migration without rewriting the RTC or needing network access.
+  if (!prefs.isKey("rtcBaseOffset")) {
+    int8_t oldOffset = getUtcOffsetHours();
+    if (prefs.putChar("rtcBaseOffset", oldOffset) != sizeof(oldOffset)) {
+      Serial.println("[RTC] Failed to save RTC timebase; offline RTC unavailable");
+    }
+  }
+  rtcBaseValid = prefs.isKey("rtcBaseOffset");
+  rtcOffsetSeconds = prefs.getChar("rtcBaseOffset", 0) * 3600;
+  time_t rtcUtc;
+  if (rtcBaseValid && isRtcPresent() && readRtcEpoch(rtcOffsetSeconds, rtcUtc)) {
+    timeval tv = {rtcUtc, 0};
+    settimeofday(&tv, nullptr);
+    clockValid = true;
+  } else if (isRtcPresent()) {
+    Serial.println("[RTC] Invalid or unavailable RTC date/time");
+  }
   if (!connectWifi(kWifiConnectTimeoutMs)) {
     Serial.println("[TimeSync] WiFi connect failed, will keep retrying");
     return;
   }
   Serial.println("[TimeSync] WiFi connected, syncing time...");
   syncTime();
-  Serial.println(timeSynced ? "[TimeSync] Time synced" : "[TimeSync] Time sync failed");
 }
 
 void maintainWifiAndTime() {
+  processNtpUpdate();
   if (WiFi.status() != WL_CONNECTED) {
     // Deliberately NOT clearing timeSynced here: the ESP32's system
     // clock keeps ticking on its own hardware timer once set, WiFi/NTP
@@ -109,12 +155,13 @@ void maintainWifiAndTime() {
     wasConnected = true;
   }
 
-  if (!timeSynced || millis() - lastResyncMillis >= kResyncIntervalMs) {
+  if (!syncStarted || millis() - lastResyncMillis >= (timeSynced ? kResyncIntervalMs : kWifiRetryIntervalMs)) {
     syncTime();
   }
 }
 
 bool isTimeSynced() { return timeSynced; }
+bool isRtcTimebaseValid() { return rtcBaseValid; }
 
 bool isWifiConnected() { return WiFi.status() == WL_CONNECTED; }
 
@@ -124,6 +171,7 @@ void saveWifiCredentials(const String &ssid, const String &password) {
 }
 
 bool getCurrentTime(struct tm &outTime) {
-  if (!timeSynced) return false;
-  return getLocalTime(&outTime, 0);
+  return clockValid && localTimeFromUtc(time(nullptr), outTime);
 }
+
+time_t getCurrentUtc() { return time(nullptr); }
