@@ -7,8 +7,7 @@
 
 // 30x30 1bpp bitmaps (row-major, MSB first, byte-per-row-aligned —
 // the format Adafruit_GFX::drawBitmap() expects), converted from the
-// Figma design's "bell 1" and "disabled 1" icon assets via
-// tools/sim's png_to_bitmap helper. Draw with:
+// Figma design's "bell 1" and "disabled 1" icon assets. Draw with:
 //   display.drawBitmap(x, y, kBellIconBitmap, 30, 30, GxEPD_BLACK);
 
 constexpr int16_t kBellIconSize = 30;

@@ -1,9 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-// Arduino.h defines PROGMEM already in the firmware build; the
-// offline preview tool (tools/sim) has no such definition, so this
-// header provides one when needed.
+// Arduino.h defines PROGMEM in the firmware build.
 #ifndef PROGMEM
 #define PROGMEM
 #endif
@@ -31,8 +29,7 @@ struct WideFont {
   uint16_t yAdvance;
 };
 
-// Works with anything exposing drawPixel(x, y, color) — GxEPD2_BW in
-// the firmware, or the offline preview Canvas in tools/sim.
+// Works with anything exposing drawPixel(x, y, color), including GxEPD2_BW.
 template <typename Display, typename Color>
 int16_t drawWideChar(Display &d, int16_t x, int16_t y, unsigned char c, const WideFont &font, Color color) {
   if (c < font.first || c > font.last) return 0;

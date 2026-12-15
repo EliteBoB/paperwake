@@ -1,9 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-// Shared between the firmware (src/EpaperDisplay.cpp) and the
-// offline layout preview tool (tools/sim), so both always draw the
-// clock face at the exact same coordinates.
+// Clock-face coordinates used by src/EpaperDisplay.cpp.
 //
 // Coordinates below were measured directly off the Figma design
 // (file 4etbWYxM7MBUU1JTfIyK6K, node 1:2/1:48, v2 — monospace

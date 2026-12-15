@@ -90,14 +90,7 @@ CRGB dismissFadeFromColor = CRGB::Black;
 CRGB lastFrontlightColor(1, 1, 1); // impossible-to-start-at value forces the first show()
 CRGB lastWakeupColor(1, 1, 1);
 
-// Same color progression as hw_tests/led_strip_test.cpp's `sunrise`
-// command (dark-orange -> deepening orange -> golden amber -> warm
-// daylight white), duplicated here rather than shared across the two
-// separate PlatformIO envs — re-applied to the main firmware's wake-up
-// ramp per explicit request, after an earlier explicit request had
-// reverted this same effect back to a plain white brightness fade (see
-// git history/project memory) — if this is ever revisited again, that
-// prior back-and-forth is worth rereading first.
+// Sunrise progresses from dark orange to warm daylight white.
 struct SunriseStage {
   uint8_t r, g, b;
 };
@@ -155,11 +148,7 @@ CRGB dimColor(CRGB color, uint8_t amount) {
 }
 
 // Interpolated color at progress `fraction` (0.0 = pre-dawn start,
-// 1.0 = full warm daylight white) through the stage table above —
-// same interpolation as led_strip_test.cpp's runSunrise(), just
-// evaluated at a single point in time instead of stepped through
-// continuously, since here it's driven by how close `now` is to the
-// alarm rather than a fixed 20s demo duration.
+// 1.0 = full warm daylight white) through the stage table above.
 CRGB sunriseColor(float fraction) {
   if (fraction < 0.0f) fraction = 0.0f;
   if (fraction > 1.0f) fraction = 1.0f;
@@ -445,11 +434,7 @@ void updateLight(const struct tm &now, bool ringing, bool frontlightKeepAlive) {
   // edited) > dismiss fade-out (incl. its own 1s tail, see
   // stopWakeupLight()) > manual night light (incl. its own fade-out
   // tail) > automatic before-alarm ramp > off, in that priority order.
-  // Uses the same color-changing sunrise progression
-  // as hw_tests/led_strip_test.cpp's `sunrise` command (sunriseColor()
-  // above) — re-added per explicit request, after an earlier explicit
-  // request had reverted this same effect back to a plain white
-  // brightness fade (see sunriseColor()'s comment).
+  // The automatic ramp uses the sunriseColor() progression above.
   //
   // Both the ringing-brightness and the ramp are gated on
   // getLightEnabled() — that setting means "the automatic wake-up

@@ -96,13 +96,6 @@ The firmware includes representative IANA `zone.tab` cities from tzdb 2026f, cov
 - `src/TimeSync.cpp`, `src/TimeSync.h` — `initRtc()`, RTC fallback
 - `platformio.ini` — RTC build configuration
 
-### Build Verification
-All 6 PlatformIO environments build successfully:
-- `esp32-s3-devkitc-1`
-- `settings-shifted`
-- `led_strip_test`
-- `rtc`
-
 ## Status
 
 This is a personal project and still a work in progress... The first prototype is being tested and refined.
