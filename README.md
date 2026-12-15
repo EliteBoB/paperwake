@@ -1,6 +1,5 @@
 # PaperWake
 
-> **Warning:** This code has not yet been tested on real hardware. The features below were implemented and compile, but need physical validation.
 >
 > **Note on AI:** Some of the recent changes were developed with AI assistance. The original author maintained the architecture, UI and design decisions; AI was used to generate, debug and iterate code.
 
@@ -28,7 +27,7 @@ PaperWake is a simple, distraction-free E-ink alarm clock. No apps, no subscript
 - **Inputs:** EC11 rotary encoder + NO-pushbuttons
 - **Optional — RTC:** DS3231 module on I2C (GPIO 21=SDA, GPIO 38=SCL), detected automatically by the firmware
 
-The print files for the enclosure can be found on my [Printables page](https://www.printables.com/model/1829351-paperwake-an-esp32-powered-e-ink-alarm-clock)
+The print files for the enclosure can be found on my [Printables page](https://www.printables.com/model/1936832-paperwake-redesign)
 
 ## Building
 
