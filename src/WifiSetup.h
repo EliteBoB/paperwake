@@ -40,3 +40,10 @@ bool isWifiSetupConnected();
 // format phones use to auto-join a wifi network, built from this
 // module's own AP credentials (not a URL, unlike SoundUpload's QR).
 String getWifiSetupApQrPayload();
+
+// Factory reset bookkeeping. The reset marker is kept in a separate NVS
+// namespace so clearing the main "paperwake" namespace cannot clear the
+// instruction to boot directly into captive-portal mode.
+void markFactoryResetPending();
+bool isFactoryResetPending();
+void clearFactoryResetPending();

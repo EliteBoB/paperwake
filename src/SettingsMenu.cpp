@@ -12,23 +12,23 @@ namespace {
 
 Preferences prefs;
 
-int snoozeMinutes = 9;
+int snoozeMinutes = 5;
 int autoOffMinutes = 10;
-int volumePercent = 70;
+int volumePercent = 80;
 int fadeInSeconds = 0; // default: no fade-in, matches the behavior before this setting existed
   // Default off (0 = "Off"): no wake-up-light ramp until the user raises
   // this above 0 — this doubles as the master enable (see
   // getLightEnabled()), there's no separate on/off item anymore.
-  int lightIntensityPercent = 0;
+  int lightIntensityPercent = 100;
   int lightDurationMinutes = 20;
   // Keep the existing 50% default; the RGB strip renders this as neutral
   // white rather than using a dedicated white LED channel.
-  int nightlightIntensityPercent = 50;
+  int nightlightIntensityPercent = 100;
   // Keep the existing 10% default, the minimum visible intensity for
   // the warm RGB frontlight.
-  int frontlightIntensityPercent = 10;
-  int utcOffsetHours = 1; // matches the old hardcoded Europe/Brussels winter-time default
-  int twelveHourTime = 0;
+  int frontlightIntensityPercent = 20;
+  int utcOffsetHours = 10;
+  int twelveHourTime = 1;
   // 0 = Auto (the pre-existing on-timer behavior), 1 = Manual (frontlight
   // stays fully on from a short EXIT press until the next alarm dismiss).
   int frontlightManualMode = 0;
@@ -44,7 +44,7 @@ int fadeInSeconds = 0; // default: no fade-in, matches the behavior before this 
   int languageValue = 0;
   // "RTC" (Settings, System tab): 0 = Off (no DS3231 module), 1 = On
   // (DS3231 present — time available immediately at boot without WiFi).
-  int rtcEnabled = 0;
+  int rtcEnabled = 1;
 
 // English labels, matching the Figma design and the rest of this
 // app's display text (the wake screen is English too) — short, since
@@ -220,12 +220,12 @@ void refreshSoundChoiceList() {
 
 void initSettingsMenu() {
   prefs.begin("paperwake", false);
-  snoozeMinutes = prefs.getUChar("snoozeMin", 9);
+  snoozeMinutes = prefs.getUChar("snoozeMin", 5);
   autoOffMinutes = prefs.getUChar("autoOffMin", 10);
-  volumePercent = prefs.getUChar("volumePct", 70);
+  volumePercent = prefs.getUChar("volumePct", 80);
   if (volumePercent < 10) volumePercent = 10; // migrate a pre-existing value below the new minimum
   fadeInSeconds = prefs.getUChar("fadeInSec", 0);
-  lightIntensityPercent = prefs.getUChar("lightPct", 0);
+  lightIntensityPercent = prefs.getUChar("lightPct", 100);
   // Migrate a pre-existing value that isn't a multiple of the new 10%
   // step (the old step was 5%) down to the nearest one below it — the
   // old separate "lightOn" on/off key is no longer read at all: if it
@@ -237,18 +237,18 @@ void initSettingsMenu() {
   // and it was already on at the time of this change.
   lightIntensityPercent = (lightIntensityPercent / 10) * 10;
   lightDurationMinutes = prefs.getUChar("lightMin", 20);
-  nightlightIntensityPercent = prefs.getUChar("nightPct", 50);
+  nightlightIntensityPercent = prefs.getUChar("nightPct", 100);
   nightlightIntensityPercent = (nightlightIntensityPercent / 10) * 10; // align to the 10% step, same reasoning as above
   if (nightlightIntensityPercent < 10) nightlightIntensityPercent = 10; // migrate a pre-existing value below the new minimum
-  frontlightIntensityPercent = prefs.getUChar("frontPct", 10);
+  frontlightIntensityPercent = prefs.getUChar("frontPct", 20);
   frontlightIntensityPercent = (frontlightIntensityPercent / 10) * 10;
   if (frontlightIntensityPercent < 10) frontlightIntensityPercent = 10; // migrate a pre-existing value below the new minimum
-  utcOffsetHours = prefs.getChar("utcOffset", 1);
-  twelveHourTime = prefs.getUChar("time12h", 0) ? 1 : 0;
+  utcOffsetHours = prefs.getChar("utcOffset", 10);
+  twelveHourTime = prefs.getUChar("time12h", 1) ? 1 : 0;
   frontlightManualMode = prefs.getUChar("frontMode", 0);
   ringModeContinuous = prefs.getUChar("ringMode", 0);
   languageValue = static_cast<int>(getLanguage());
-  rtcEnabled = prefs.getUChar("rtcOn", 0);
+  rtcEnabled = prefs.getUChar("rtcOn", 1);
   selectedSoundFile = prefs.getString("soundFile", "");
 }
 

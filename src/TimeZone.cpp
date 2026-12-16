@@ -29,7 +29,11 @@ int regionForName(const char *name) {
 void initTimeZone() {
   if (!prefs.begin("paperwake", false)) Serial.println("[TimeZone] Failed to open preferences");
   String name = prefs.getString("tzName", "");
-  if (!name.length()) return;
+  if (!name.length()) {
+    selectedZone = findZone("Australia/Brisbane");
+    if (selectedZone < 0) Serial.println("[TimeZone] Default timezone Australia/Brisbane not found");
+    return;
+  }
   selectedZone = findZone(name.c_str());
   if (selectedZone < 0) Serial.printf("[TimeZone] Unknown saved timezone: %s\n", name.c_str());
 }

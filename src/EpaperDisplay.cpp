@@ -792,14 +792,6 @@ constexpr int16_t kWifiSetupQrModuleScale = kWifiSetupQrAreaSize / kWifiSetupQrM
 constexpr int16_t kWifiSetupQrRenderedSize = kWifiSetupQrModules * kWifiSetupQrModuleScale;
 constexpr int16_t kWifiSetupQrX = kScreenW - kWifiSetupQrMargin - kWifiSetupQrRenderedSize;
 constexpr int16_t kWifiSetupQrY = kWifiSetupQrMargin + (kWifiSetupQrAreaSize - kWifiSetupQrRenderedSize) / 2;
-// Bottom-aligned with the QR code, same reasoning as kUploadExitHintBaselineY above.
-constexpr int16_t kWifiSetupExitHintBaselineY = kWifiSetupQrY + kWifiSetupQrRenderedSize - 5; // nudged up 5px per live feedback
-
-void drawWifiSetupStatusArea() {
-  drawWideText(display, kWifiSetupTextX, kWifiSetupStatusBaselineY, getWifiSetupStatusLine().c_str(),
-               GoogleSansFlex_Regular13pt7b, GxEPD_BLACK);
-}
-
 // Doesn't change while the screen is up (AP credentials are fixed) —
 // only ever called once, from drawWifiSetupScreen()'s full refresh.
 void drawWifiSetupQrCode() {
@@ -836,35 +828,21 @@ void drawWifiSetupScreen() {
                  GoogleSansFlex_Regular13pt7b, GxEPD_BLACK);
     drawWideText(display, kWifiSetupTextX, kWifiSetupPasswordBaselineY, passwordLine.c_str(),
                  GoogleSansFlex_Regular13pt7b, GxEPD_BLACK);
-    drawWifiSetupStatusArea();
     // First-setup step-by-step instructions (drawWifiSetupScreen() only —
-    // these never change while the screen is up). The exit hint below
-    // moved right (under the QR code) to leave room for them.
+    // these never change while the screen is up).
     drawWideText(display, kWifiSetupTextX, kWifiSetupStep1BaselineY,
-                 strings().wifiStep1, GoogleSansFlex_Regular12pt7b, GxEPD_BLACK);
+                 strings().wifiStep1, GoogleSansFlex_Regular13pt7b, GxEPD_BLACK);
     drawWideText(display, kWifiSetupTextX, kWifiSetupStep2BaselineY,
-                 strings().wifiStep2, GoogleSansFlex_Regular12pt7b, GxEPD_BLACK);
-    // Exit hint, right-aligned under the QR code (was left-aligned with
-    // the text column; moved so the step instructions above fit).
-    int16_t hintWidth = measureWideText(exitHintText(), GoogleSansFlex_Regular13pt7b);
-    int16_t hintX = kWifiSetupQrX + (kWifiSetupQrRenderedSize - hintWidth) / 2;
-    if (hintX < kWifiSetupTextX) hintX = kWifiSetupTextX; // degenerate-QR safety net
-    drawWideText(display, hintX, kWifiSetupExitHintBaselineY, exitHintText(), GoogleSansFlex_Regular13pt7b,
+                 strings().wifiStep2, GoogleSansFlex_Regular13pt7b, GxEPD_BLACK);
+    // Keep the exit hint in the left text column below the steps.
+    // It must never be drawn across the QR code at the right.
+    drawWideText(display, kWifiSetupTextX, kWifiSetupExitHintBaselineY, exitHintText(), GoogleSansFlex_Regular13pt7b,
                  GxEPD_BLACK);
     drawWifiSetupQrCode();
   } while (display.nextPage());
 }
 
 void updateWifiSetupStatusPartial() {
-  // Width stops short of the QR code, same reasoning as
-  // updateUploadStatusPartial() above (a full-width partial window
-  // would wipe out a slice of the QR code on every status change).
-  int16_t areaW = kWifiSetupQrX - 10;
-  display.setPartialWindow(0, kWifiSetupStatusBaselineY - 30, areaW, 60);
-  display.firstPage();
-  do {
-    display.fillScreen(GxEPD_WHITE);
-    drawWifiSetupStatusArea();
-  } while (display.nextPage());
+  // Status text is intentionally omitted from the WiFi setup screen.
 }
 

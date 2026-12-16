@@ -1,6 +1,7 @@
 #include "WifiSetup.h"
 
 #include <DNSServer.h>
+#include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
 
@@ -196,4 +197,26 @@ bool isWifiSetupConnected() { return connectedFlag; }
 
 String getWifiSetupApQrPayload() {
   return String("WIFI:T:WPA;S:") + kWifiSetupApSsid + ";P:" + kWifiSetupApPassword + ";;";
+}
+
+void markFactoryResetPending() {
+  Preferences resetPrefs;
+  resetPrefs.begin("pw-reset", false);
+  resetPrefs.putBool("pending", true);
+  resetPrefs.end();
+}
+
+bool isFactoryResetPending() {
+  Preferences resetPrefs;
+  resetPrefs.begin("pw-reset", true);
+  bool pending = resetPrefs.getBool("pending", false);
+  resetPrefs.end();
+  return pending;
+}
+
+void clearFactoryResetPending() {
+  Preferences resetPrefs;
+  resetPrefs.begin("pw-reset", false);
+  resetPrefs.remove("pending");
+  resetPrefs.end();
 }

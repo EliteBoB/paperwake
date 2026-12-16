@@ -18,6 +18,7 @@
 #include "TimeZoneRules.h"
 #include "Version.h"
 #include "WebPortalStyle.h"
+#include "WifiSetup.h"
 #include "secrets.h"
 
 namespace {
@@ -556,9 +557,7 @@ void handleSystem() {
                 kFirmwareVersion + "</b></section>";
 
   body += "<section class='card'><h2>Firmware update</h2>"
-          "<p>Upload a <code>.bin</code> built for this project "
-          "(PlatformIO: <code>pio run -e esp32-s3-devkitc-1</code>, file at "
-          "<code>.pio/build/esp32-s3-devkitc-1/firmware.bin</code>).</p>"
+          "<p>Upload a <code>firmware.bin</code> built for this device.</p>"
           "<form method='POST' action='/ota' enctype='multipart/form-data'>"
           "<label for='firmware'>Firmware file</label><input id='firmware' type='file' name='firmware' accept='.bin' required>"
           "<button type='submit'>Install update</button></form>"
@@ -576,6 +575,11 @@ void handleSystem() {
 
   body += "<section class='card'><h2>Restart</h2>"
           "<form method='POST' action='/restart'><button type='submit'>Restart clock</button></form></section>";
+
+  body += "<section class='card'><h2>Factory reset</h2>"
+          "<form method='POST' action='/factory-reset' "
+          "onsubmit=\"return confirm('Are you sure that you want to perform a factory reset?')\">"
+          "<button class='danger' type='submit'>Factory reset</button></form></section>";
 
   server.send(200, "text/html", htmlPage("PaperWake system", body));
 }
@@ -670,6 +674,23 @@ void handleRestart() {
   server.send(200, "text/html",
               htmlPage("PaperWake", "<h3>Restarting...</h3><p>The clock will be back in a few seconds.</p>"));
   delay(500);
+  ESP.restart();
+}
+
+void handleFactoryReset() {
+  Preferences resetPrefs;
+  resetPrefs.begin("paperwake", false);
+  bool cleared = resetPrefs.clear();
+  resetPrefs.end();
+
+  markFactoryResetPending();
+  WiFi.disconnect(true);
+
+  server.send(200, "text/html",
+              htmlPage("PaperWake", "<h3>Factory reset complete</h3>"
+                                    "<p>The clock is restarting into WiFi setup.</p>"));
+  delay(500);
+  if (!cleared) Serial.println("[WebAdmin] Factory reset NVS clear failed");
   ESP.restart();
 }
 
@@ -823,6 +844,7 @@ void initWebAdmin() {
   server.on("/config/export", HTTP_GET, handleConfigExport);
   server.on("/config/import", HTTP_POST, handleConfigImportDone, handleConfigImportUpload);
   server.on("/restart", HTTP_POST, handleRestart);
+  server.on("/factory-reset", HTTP_POST, handleFactoryReset);
   server.on("/upload-portal", HTTP_GET, handleUploadPortalRedirect);
   registerSoundUploadRoutes(server);
   handlersRegistered = true;

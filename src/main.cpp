@@ -235,7 +235,13 @@ void setup() {
   // avoids that contention entirely — delaying when the background
   // preload starts by a few seconds doesn't matter in practice, it
   // just needs to finish sometime before the first alarm.
-  beginWifiAndTime();
+  if (isFactoryResetPending()) {
+    // A confirmed factory reset explicitly starts captive-portal setup,
+    // even if the RTC still has a valid clock or secrets.h contains a
+    // compile-time WiFi fallback.
+  } else {
+    beginWifiAndTime();
+  }
   // Before initSound(): the audio task it starts begins background-
   // preloading the selected sound almost immediately (see Sound.h),
   // which needs the SD card already mounted — otherwise that very
@@ -249,7 +255,13 @@ void setup() {
   initWebAdmin();
 
   struct tm now;
-  if (getCurrentTime(now)) {
+  if (isFactoryResetPending()) {
+    mode = Mode::WIFI_SETUP;
+    wifiSetupCancelable = false;
+    webAdminSuspend();
+    beginWifiSetup();
+    drawWifiSetupScreen();
+  } else if (getCurrentTime(now)) {
     AlarmTime shown = displayedAlarm(now);
     drawFullClockFace(now, shown.hour, shown.minute, shown.enabled);
     lastDrawnMinute = now.tm_min;
@@ -319,6 +331,7 @@ void loop() {
         wifiSetupShowingConnected = false;
         endWifiSetup();
         webAdminResume(); // home-WiFi is up again — port 80 free for the admin portal
+        clearFactoryResetPending();
         syncTime();
         struct tm connectedNow;
         if (getCurrentTime(connectedNow)) {

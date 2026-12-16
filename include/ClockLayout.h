@@ -225,13 +225,12 @@ constexpr int16_t kWifiSetupTextX = 48; // matches kUploadTextX/kSettingsTitleX
 constexpr int16_t kWifiSetupTitleBaselineY = 51; // matches kUploadTitleBaselineY
 constexpr int16_t kWifiSetupSsidBaselineY = 95;
 constexpr int16_t kWifiSetupPasswordBaselineY = 130;
-constexpr int16_t kWifiSetupStatusBaselineY = 180; // matches kUploadStatusBaselineY
-
 // Step-by-step first-setup instructions, drawn between the status line
 // and the bottom edge — the area left free under the left text column
-// (the QR code occupies the right side). The EXIT hint is right-aligned
-// under the QR code to keep this area clear.
-constexpr int16_t kWifiSetupStep1BaselineY = 203;
-constexpr int16_t kWifiSetupStep2BaselineY = 226;
+// (the QR code occupies the right side). The EXIT hint stays in this
+// left column too, below the steps, so it never covers the QR code.
+constexpr int16_t kWifiSetupStep1BaselineY = 180;
+constexpr int16_t kWifiSetupStep2BaselineY = 211;
+constexpr int16_t kWifiSetupExitHintBaselineY = 258;
 
 } // namespace ClockLayout

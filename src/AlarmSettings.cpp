@@ -19,7 +19,7 @@ String storedAlarmNames[kMaxAlarms];
 String storedAlarmSounds[kMaxAlarms];
 bool storedAlarmSoundSet[kMaxAlarms] = {};
 int alarmCount = 1;
-AlarmTime draft = {7, 0, true, kAllDaysMask};
+AlarmTime draft = {7, 0, false, kAllDaysMask};
 
 String defaultAlarmName(int index) { return "Alarm " + String(index + 1); }
 
@@ -82,7 +82,7 @@ AlarmTime alarmAt(int index) {
 void initAlarmSettings() {
   prefs.begin(kPrefsNamespace, false);
 
-  for (int i = 0; i < kMaxAlarms; i++) storedAlarms[i] = {7, 0, i == 0, kAllDaysMask};
+  for (int i = 0; i < kMaxAlarms; i++) storedAlarms[i] = {7, 0, false, kAllDaysMask};
   alarmCount = 1;
 
   size_t blobLen = prefs.getBytesLength(kBlobKey);
@@ -106,7 +106,7 @@ void initAlarmSettings() {
     // of restoring its last-known value.
     storedAlarms[0].hour = prefs.getUChar("hour", 7);
     storedAlarms[0].minute = prefs.getUChar("minute", 0);
-    storedAlarms[0].enabled = prefs.getBool("enabled", true);
+    storedAlarms[0].enabled = prefs.getBool("enabled", false);
     storedAlarms[0].daysMask = kAllDaysMask;
     alarmCount = 1;
     persist();
